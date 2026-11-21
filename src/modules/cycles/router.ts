@@ -444,20 +444,27 @@ cyclesRouter.get('/eligible-treatments', validateQuery(eligibleTreatmentsQuery),
           { status: 'active', cycles: { none: { closedAt: null, status: { in: [...OPEN] } } } },
           await requiredBranchScope(tx, tenant),
           query.q ? { patient: { fullName: { contains: query.q, mode: 'insensitive' } } } : {},
+          query.patient_id ? { patientId: query.patient_id } : {},
         ],
       },
       include: {
         patient: { select: { id: true, fullName: true } },
-        medication: { select: { genericName: true, brandName: true, presentation: true } },
+        medication: { select: { genericName: true, brandName: true, presentation: true, doseUnit: true } },
         responsibleUser: { select: { id: true, name: true } },
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: 50,
     });
+    const branches = await tx.branch.findMany({ where: { id: { in: [...new Set(rows.map((row) => row.branchId))] } }, select: { id: true, name: true } });
+    const branchNames = new Map(branches.map((branch) => [branch.id, branch.name]));
     return rows.map((row) => ({
       id: row.id,
+      name: row.name ?? null,
+      prescriber_name: row.prescriberName ?? null,
+      branch_name: branchNames.get(row.branchId) ?? null,
       patient: { id: row.patient.id, name: row.patient.fullName },
       medication: `${row.medication.genericName ?? row.medication.brandName ?? row.medication.presentation} ${row.medication.presentation}`.trim(),
+      dose_unit: row.medication.doseUnit,
       branch_id: row.branchId,
       quantity_per_cycle: row.quantityPerCycle.toString(),
       coverage_end_on: row.coverageEndOn ? row.coverageEndOn.toISOString().slice(0, 10) : null,

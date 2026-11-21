@@ -19,7 +19,7 @@ export const doctorPatch = z.object(doctorFields).partial().strict()
 export const doctorParams = z.object({ id: z.string().min(1) });
 export const doctorListQuery = z.object({
   q: z.string().trim().max(100).optional(),
-  isActive: z.enum(['true', 'false']).optional(),
+  isActive: z.enum(['true', 'false', 'all']).optional(),
   specialtyId: z.string().optional(),
   medicalCenterId: z.string().optional(),
   ...pagingFields,

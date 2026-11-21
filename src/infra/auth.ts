@@ -1,6 +1,8 @@
 import { betterAuth } from 'better-auth';
 import { prismaAdapter } from 'better-auth/adapters/prisma';
 import { organization } from 'better-auth/plugins';
+import { APIError } from 'better-auth/api';
+import { isPlatformOwner } from '../domain/platform-owner.js';
 import { allowedOrigins, env } from '../config/env.js';
 import { prisma, withTenant } from './prisma.js';
 import { record } from '../modules/audit/record.js';
@@ -14,6 +16,16 @@ async function recordSessionEvent(userId: string, action: 'auth.login' | 'auth.l
   ));
 }
 
+// Users whose companies are all inactive cannot sign in. The platform owner is exempt so they can reactivate companies.
+async function assertCompanyAllowsLogin(userId: string) {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
+  if (isPlatformOwner(user?.email)) return;
+  const memberships = await prisma.member.findMany({ where: { userId }, select: { organization: { select: { status: true } } } });
+  if (memberships.length > 0 && memberships.every((member) => member.organization.status !== 'active')) {
+    throw new APIError('FORBIDDEN', { message: 'Tu compañía está inactiva. Contacta a un administrador.', code: 'COMPANY_INACTIVE' });
+  }
+}
+
 export const auth = betterAuth({
   appName: 'MAS CARE',
   database: prismaAdapter(prisma, { provider: 'postgresql' }),
@@ -22,7 +34,7 @@ export const auth = betterAuth({
   trustedOrigins: allowedOrigins,
   databaseHooks: {
     session: {
-      create: { after: async (session) => recordSessionEvent(session.userId, 'auth.login') },
+      create: { before: async (session) => { await assertCompanyAllowsLogin(session.userId); }, after: async (session) => recordSessionEvent(session.userId, 'auth.login') },
       delete: { before: async (session) => recordSessionEvent(session.userId, 'auth.logout') },
     },
   },

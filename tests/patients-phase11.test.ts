@@ -55,16 +55,16 @@ describe.skipIf(!enabled)('phase 1.1 patient and medication APIs', () => {
     const created = await ownerA.post('/api/v1/patients').send(patientInput).expect(201);
     const patientId = created.body.patient.id as string;
     expect(created.body.patient).toMatchObject({ ...patientInput, birthDate: `${patientInput.birthDate}T00:00:00.000Z`, organizationId: context.organization.id, createdBy: context.user.id });
-    expect(created.body.possibleDuplicates).toEqual([]);
 
     await ownerA.post('/api/v1/patients/check-duplicates').send({ documentId: patientInput.documentId }).expect(200)
-      .expect(({ body }) => expect(body.data.map((row: { id: string }) => row.id)).toContain(patientId));
+      .expect(({ body }) => expect(body).toEqual({ fields: ['documentId'] }));
     await ownerA.post('/api/v1/patients/check-duplicates').send({ phone: patientInput.phone }).expect(200)
-      .expect(({ body }) => expect(body.data.map((row: { id: string }) => row.id)).toContain(patientId));
+      .expect(({ body }) => expect(body).toEqual({ fields: ['phone'] }));
     await ownerB.post('/api/v1/patients/check-duplicates').send({ documentId: patientInput.documentId, phone: patientInput.phone }).expect(200)
-      .expect(({ body }) => expect(body.data).toEqual([]));
-    const duplicateCreate = await ownerA.post('/api/v1/patients').send({ ...patientInput, fullName: `Duplicate ${suffix}` }).expect(201);
-    expect(duplicateCreate.body.possibleDuplicates.map((row: { id: string }) => row.id)).toContain(patientId);
+      .expect(({ body }) => expect(body.fields).toEqual([]));
+    const duplicateCreate = await ownerA.post('/api/v1/patients').send({ ...patientInput, fullName: `Duplicate ${suffix}` }).expect(409);
+    expect(duplicateCreate.body.error?.code ?? duplicateCreate.body.code).toBe('PATIENT_DUPLICATE');
+    expect(JSON.stringify(duplicateCreate.body)).not.toContain(patientId);
 
     const caregiver = await ownerA.post(`/api/v1/patients/${patientId}/caregivers`)
       .send({ fullName: 'Example caregiver', phone: '70000009', relationship: 'Sibling', isPrimary: true }).expect(201);

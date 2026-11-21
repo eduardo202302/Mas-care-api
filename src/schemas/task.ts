@@ -2,15 +2,25 @@ import { z } from 'zod';
 import { pagingFields } from '../infra/pagination.js';
 
 export const taskTypes = ['call', 'renew_prescription', 'prepare_delivery', 'other'] as const;
-export const taskStatuses = ['open', 'done', 'cancelled'] as const;
+/** open = Pendiente, in_progress = En proceso, done = Terminada. */
+export const taskStatuses = ['open', 'in_progress', 'done', 'cancelled'] as const;
+export const activeTaskStatuses = ['open', 'in_progress'] as const;
 export const taskPriorities = ['low', 'medium', 'high', 'urgent'] as const;
 export const taskFilters = ['all', 'today', 'overdue', 'upcoming'] as const;
+
+/** Tolerancia de UTC+14: "hoy" en cualquier zona horaria nunca es anterior a 14h antes del inicio del día UTC. */
+const DUE_TOLERANCE_MS = 14 * 60 * 60 * 1000;
+const dueAtField = z.coerce.date().refine((value) => {
+  const now = new Date();
+  const dayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return value.getTime() >= dayStart - DUE_TOLERANCE_MS;
+}, 'La fecha de vencimiento no puede ser anterior a hoy');
 
 const taskFields = {
   type: z.enum(taskTypes),
   title: z.string().trim().min(1).max(200),
   description: z.string().trim().max(5000).nullable().optional(),
-  due_at: z.coerce.date().nullable().optional(),
+  due_at: dueAtField,
   priority: z.enum(taskPriorities).optional(),
   reminder_minutes_before: z.coerce.number().int().min(0).nullable().optional(),
   assigned_to: z.string().min(1).nullable().optional(),
@@ -26,9 +36,11 @@ export const taskPatch = z.object({
   ...taskFields,
   type: taskFields.type.optional(),
   title: taskFields.title.optional(),
+  due_at: dueAtField.optional(),
   status: z.enum(taskStatuses).optional(),
 }).strict().refine((value) => Object.keys(value).length > 0, 'Proporciona al menos un campo para actualizar');
 export const taskParams = z.object({ id: z.string().min(1) });
+export const taskCommentCreate = z.object({ body: z.string().trim().min(1).max(2000) }).strict();
 
 const filterAliases: Record<string, (typeof taskFilters)[number]> = {
   all: 'all', todas: 'all',
@@ -44,7 +56,7 @@ export function parseTaskFilter(value: string | undefined): (typeof taskFilters)
 
 export const taskListQuery = z.object({
   filter: z.string().optional(),
-  status: z.enum(taskStatuses).optional(),
+  status: z.string().transform((value) => value.split(',')).pipe(z.array(z.enum(taskStatuses)).min(1)).optional(),
   branch_id: z.string().optional(),
   patient_id: z.string().optional(),
   treatment_id: z.string().optional(),

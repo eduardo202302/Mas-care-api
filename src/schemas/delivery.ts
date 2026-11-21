@@ -10,6 +10,7 @@ export const deliveryInput = z.object({
   picked_up_by: pickedUpBy,
   picked_up_by_name: z.string().trim().min(1).max(160).nullable().optional(),
   notes: z.string().trim().max(5000).nullable().optional(),
+  open_next_cycle: z.boolean().default(true),
 }).strict();
 
 export const deliveryHeaders = z.object({

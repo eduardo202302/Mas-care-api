@@ -4,6 +4,7 @@ import { prisma } from './prisma.js';
 import { ApiError } from './errors.js';
 import type { PermissionSet } from '../domain/permissions.js';
 import { getRoleAccess } from './role-access.js';
+import { isPlatformOwner } from '../domain/platform-owner.js';
 import { ensureOrganizationMaster } from '../modules/roles/system-roles.js';
 
 declare global {
@@ -31,8 +32,13 @@ export async function resolveTenant(req: Request, _res: Response, next: NextFunc
       if (memberships.length === 1) orgId = memberships[0]!.organizationId;
     }
     if (!orgId) throw new ApiError(403, 'ORGANIZATION_REQUIRED', 'Select an active organization');
-    const member = await prisma.member.findFirst({ where: { userId: session.user.id, organizationId: orgId }, select: { roleId: true } });
+    const member = await prisma.member.findFirst({ where: { userId: session.user.id, organizationId: orgId }, select: { roleId: true, isActive: true } });
     if (!member) throw new ApiError(403, 'TENANT_FORBIDDEN', 'Organization access denied');
+    const company = await prisma.organization.findUnique({ where: { id: orgId }, select: { status: true } });
+    if (company?.status === 'inactive' && !isPlatformOwner(session.user.email)) {
+      throw new ApiError(403, 'COMPANY_INACTIVE', 'Tu compañía está inactiva. Contacta a un administrador.');
+    }
+    if (!member.isActive) throw new ApiError(403, 'USER_INACTIVE', 'Tu usuario está inactivo. Contacta a un administrador.');
     // A member without a role in an organization nobody administers yet (a brand-new one) becomes its Master.
     let roleId = member.roleId;
     if (!roleId) {

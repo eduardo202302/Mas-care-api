@@ -1,9 +1,10 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { Prisma } from '@prisma/client';
 import type { Role as DbRole } from '@prisma/client';
 import type { z } from 'zod';
 import { puede, type Action } from '../../domain/permissions.js';
 import { normalizeGrants, type Grant, type MenuRow } from '../../domain/menu-tree.js';
+import { derivePermissions, hasViewableScreen } from '../../domain/screen-permissions.js';
 import { ApiError } from '../../infra/errors.js';
 import { optionalPaging, sliceIfPaged } from '../../infra/pagination.js';
 import { withTenant } from '../../infra/prisma.js';
@@ -46,7 +47,7 @@ function assertCanGrant(
 ) {
   const missing = (permissions ?? []).filter((action) => !tenant.permissions.has(action));
   if (missing.length) {
-    throw new ApiError(403, 'PERMISSION_NOT_GRANTABLE', 'No puedes otorgar permisos que tu rol no tiene.', { permissions: `No puedes otorgar: ${missing.join(', ')}.` });
+    throw new ApiError(403, 'PERMISSION_NOT_GRANTABLE', 'No puedes otorgar permisos que tu rol no tiene.', { items: `Alguna pantalla otorga accesos que tu rol no tiene: ${missing.join(', ')}.` });
   }
   if (allBranches && !tenant.allBranches) {
     throw new ApiError(403, 'PERMISSION_NOT_GRANTABLE', 'No puedes dar acceso a todas las sucursales si tu rol no lo tiene.', { allBranches: 'Tu rol no tiene acceso a todas las sucursales.' });
@@ -71,6 +72,7 @@ const loadMemberCounts = async (tx: Prisma.TransactionClient, organizationId: st
 };
 
 const invalidMenu = () => new ApiError(400, 'INVALID_MENU_ITEM', 'Algún ítem de menú no existe.', { items: 'Algún ítem de menú no existe.' });
+const screenRequired = () => new ApiError(400, 'ROLE_SCREEN_REQUIRED', 'Selecciona al menos una pantalla para el rol.', { items: 'Selecciona al menos una pantalla.' });
 const masterLocked = (field: string) =>
   new ApiError(400, 'SYSTEM_ROLE_LOCKED', 'El rol Master siempre tiene acceso total: solo puedes cambiar su descripción.', { [field]: 'No editable en el rol Master.' });
 
@@ -109,17 +111,19 @@ rolesRouter.post('/', validateBody(roleCreate), async (req, res) => {
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'roles:write');
   const input = req.body as z.infer<typeof roleCreate>;
-  assertCanGrant(tenant, input.permissions, input.allBranches);
   const catalog: MenuRow[] = await loadCatalog();
   const { grants, unknown } = normalizeGrants(input.items, catalog);
   if (unknown.length) throw invalidMenu();
+  if (!hasViewableScreen(grants, catalog)) throw screenRequired();
+  const permissions = derivePermissions(grants, catalog);
+  assertCanGrant(tenant, permissions, input.allBranches);
   const dto = await withTenant(tenant.organizationId, async (tx) => {
     const role = await tx.role.create({
       data: {
         organizationId: tenant.organizationId,
         name: input.name,
         description: input.description ?? null,
-        permissions: [...new Set(input.permissions)],
+        permissions,
         allBranches: input.allBranches ?? false,
         isActive: input.isActive ?? true,
       } as Prisma.RoleUncheckedCreateInput,
@@ -139,17 +143,19 @@ rolesRouter.patch('/:id', validateParams(roleParams), validateBody(rolePatch), a
   const catalog = await loadCatalog();
   const normalized = input.items ? normalizeGrants(input.items, catalog) : null;
   if (normalized?.unknown.length) throw invalidMenu();
+  if (normalized && !hasViewableScreen(normalized.grants, catalog)) throw screenRequired();
+  const derived = normalized ? derivePermissions(normalized.grants, catalog) : undefined;
   const dto = await withTenant(tenant.organizationId, async (tx) => {
     const current = await tx.role.findFirst({ where: { id } });
     if (!current) throw new ApiError(404, 'NOT_FOUND', 'Role not found');
     if (isMasterRole(current)) {
       if (input.name !== undefined && input.name !== current.name) throw masterLocked('name');
       if (input.isActive !== undefined && input.isActive !== current.isActive) throw masterLocked('isActive');
-      for (const field of ['permissions', 'allBranches', 'items'] as const) {
+      for (const field of ['allBranches', 'items'] as const) {
         if (input[field] !== undefined) throw masterLocked(field);
       }
     } else {
-      assertCanGrant(tenant, input.permissions, input.allBranches);
+      assertCanGrant(tenant, derived, input.allBranches);
     }
     const memberCount = await countMembers(tx, tenant.organizationId, id);
     if (input.isActive === false && memberCount > 0) {
@@ -158,7 +164,7 @@ rolesRouter.patch('/:id', validateParams(roleParams), validateBody(rolePatch), a
     const data: Prisma.RoleUncheckedUpdateInput = {
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.description !== undefined ? { description: input.description } : {}),
-      ...(input.permissions !== undefined ? { permissions: [...new Set(input.permissions)] } : {}),
+      ...(derived ? { permissions: derived } : {}),
       ...(input.allBranches !== undefined ? { allBranches: input.allBranches } : {}),
       ...(input.isActive !== undefined ? { isActive: input.isActive } : {}),
     };
@@ -174,7 +180,9 @@ rolesRouter.patch('/:id', validateParams(roleParams), validateBody(rolePatch), a
   res.json(dto);
 });
 
-rolesRouter.delete('/:id', validateParams(roleParams), async (req, res) => {
+// Hard delete. Menu grants cascade in the schema; members hold the role through a
+// nullable FK that would silently drop their access, so assigned roles block.
+const purgeRole = async (req: Request, res: Response) => {
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'roles:write');
   const { id } = res.locals.validatedParams as z.infer<typeof roleParams>;
@@ -182,12 +190,23 @@ rolesRouter.delete('/:id', validateParams(roleParams), async (req, res) => {
     const role = await tx.role.findFirst({ where: { id } });
     if (!role) throw new ApiError(404, 'NOT_FOUND', 'Role not found');
     if (role.isSystem) throw new ApiError(400, 'SYSTEM_ROLE_LOCKED', 'El rol Master no se puede eliminar.');
-    if (await countMembers(tx, tenant.organizationId, role.id) > 0) {
-      throw new ApiError(409, 'ROLE_IN_USE', 'No puedes eliminar un rol con usuarios asignados.');
+    const members = await countMembers(tx, tenant.organizationId, role.id);
+    if (members > 0) {
+      throw new ApiError(409, 'ROLE_IN_USE', `No se puede borrar: tiene registros relacionados (${members} usuario${members === 1 ? '' : 's'}). Reasigna sus usuarios primero.`);
     }
-    await tx.role.delete({ where: { organizationId_id: { organizationId: tenant.organizationId, id } } });
-    await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'role.delete', subjectId: id });
+    try {
+      await tx.role.delete({ where: { organizationId_id: { organizationId: tenant.organizationId, id } } });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2003' || error.code === 'P2014')) {
+        throw new ApiError(409, 'ROLE_IN_USE', 'No se puede borrar: tiene registros relacionados. Reasigna sus usuarios primero.');
+      }
+      throw error;
+    }
+    await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'role.purge', subjectId: id });
   });
   invalidateRoleAccess(tenant.organizationId, id);
   res.status(204).end();
-});
+};
+
+rolesRouter.delete('/:id/permanent', validateParams(roleParams), purgeRole);
+rolesRouter.delete('/:id', validateParams(roleParams), purgeRole);

@@ -133,14 +133,17 @@ describe('menu and role schemas', () => {
     expect(menuPatch.safeParse({ isActive: false }).success).toBe(true);
   });
 
-  it('validates roles with their own permissions and branch access', () => {
-    expect(roleCreate.safeParse({ name: 'Caja', permissions: ['patients:read', 'tasks:write'], allBranches: false }).success).toBe(true);
-    expect(roleCreate.safeParse({ name: 'Caja' }).success).toBe(true);
-    expect(roleCreate.safeParse({ name: 'Caja', permissions: ['not:a-permission'] }).success).toBe(false);
-    expect(roleCreate.safeParse({ name: 'Caja', baseRole: 'operator' }).success).toBe(false);
-    expect(roleCreate.safeParse({ name: 'C' }).success).toBe(false);
+  it('validates roles by their screens and branch access', () => {
+    const items = [{ menuItemId: 'menu_inicio' }];
+    expect(roleCreate.safeParse({ name: 'Caja', items, allBranches: false }).success).toBe(true);
+    expect(roleCreate.safeParse({ name: 'Caja' }).success).toBe(false);
+    expect(roleCreate.safeParse({ name: 'Caja', items: [] }).success).toBe(false);
+    expect(roleCreate.safeParse({ name: 'Caja', items, permissions: ['patients:read'] }).success).toBe(false);
+    expect(roleCreate.safeParse({ name: 'Caja', items, baseRole: 'operator' }).success).toBe(false);
+    expect(roleCreate.safeParse({ name: 'C', items }).success).toBe(false);
     expect(rolePatch.safeParse({}).success).toBe(false);
-    expect(rolePatch.safeParse({ permissions: ['patients:read'] }).success).toBe(true);
+    expect(rolePatch.safeParse({ items }).success).toBe(true);
+    expect(rolePatch.safeParse({ items: [] }).success).toBe(false);
   });
 });
 

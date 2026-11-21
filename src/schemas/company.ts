@@ -87,6 +87,8 @@ export const companyPatch = companyCreate.partial().strict();
 
 export const companyListQuery = z.object({
   q: z.string().trim().max(120).optional(),
+  // 'all' = active and inactive together (same as omitting it).
+  status: z.enum([...companyStatuses, 'all']).optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
   ...pagingFields,
 });

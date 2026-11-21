@@ -29,7 +29,7 @@ const addressField = (details: unknown, key: string): string | null => {
 
 type PatientRow = Prisma.PatientGetPayload<{ include: { primaryBranch: { select: { name: true } }; responsibleUser: { select: { name: true } } } }>;
 const patientColumns: Def<PatientRow> = {
-  id: { header: 'ID', value: (r) => r.id },
+  numericId: { header: 'ID', value: (r) => r.numericId.toString() },
   fullName: { header: 'Nombre', value: (r) => r.fullName },
   documentId: { header: 'Documento', value: (r) => r.documentId },
   birthDate: { header: 'Fecha de nacimiento', value: (r) => date(r.birthDate) },
@@ -50,7 +50,7 @@ const patientColumns: Def<PatientRow> = {
 
 type MedicationRow = Prisma.MedicationGetPayload<object>;
 const medicationColumns: Def<MedicationRow> = {
-  id: { header: 'ID', value: (r) => r.id },
+  numericId: { header: 'ID', value: (r) => r.numericId.toString() },
   brandName: { header: 'Marca', value: (r) => r.brandName },
   genericName: { header: 'Genérico', value: (r) => r.genericName },
   activeIngredient: { header: 'Principio activo', value: (r) => r.activeIngredient },
@@ -67,7 +67,7 @@ type CycleRow = Prisma.RefillCycleGetPayload<{
   };
 }>;
 const cycleColumns: Def<CycleRow> = {
-  id: { header: 'ID ciclo', value: (r) => r.id },
+  numericId: { header: 'ID ciclo', value: (r) => r.numericId.toString() },
   status: { header: 'Estado', value: (r) => r.status },
   expectedOn: { header: 'Fecha prevista', value: (r) => date(r.expectedOn) },
   expectedQuantity: { header: 'Cantidad prevista', value: (r) => num(r.expectedQuantity) },
@@ -94,7 +94,7 @@ type TreatmentRow = Prisma.TreatmentGetPayload<{
   };
 }>;
 const treatmentColumns: Def<TreatmentRow> = {
-  id: { header: 'ID', value: (r) => r.numericId.toString() },
+  numericId: { header: 'ID', value: (r) => r.numericId.toString() },
   branchName: { header: 'Sucursal', value: (r) => r.branch.name },
   status: { header: 'Estado', value: (r) => r.status },
   patientName: { header: 'Paciente', value: (r) => r.patient.fullName },
@@ -158,7 +158,7 @@ async function loadRows(entity: ExportEntity, tenant: NonNullable<Express.Reques
   if (entity === 'medications') {
     return tx.medication.findMany({
       where: {
-        archivedAt: null,
+        ...(input.archived === 'all' ? {} : { archivedAt: input.archived === 'true' ? { not: null } : null }),
         ...(input.q ? { OR: [
           { brandName: { contains: input.q, mode: 'insensitive' } },
           { genericName: { contains: input.q, mode: 'insensitive' } },
@@ -171,7 +171,7 @@ async function loadRows(entity: ExportEntity, tenant: NonNullable<Express.Reques
   }
   if (entity === 'patients') {
     const where = await patientWhere(tx, tenant, {
-      archivedAt: null,
+      ...(input.archived === 'all' ? {} : { archivedAt: input.archived === 'true' ? { not: null } : null }),
       ...(input.branchId ? { primaryBranchId: input.branchId } : {}),
       ...(input.q ? { OR: [
         { fullName: { contains: input.q, mode: 'insensitive' } },

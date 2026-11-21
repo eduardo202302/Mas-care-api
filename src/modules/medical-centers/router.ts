@@ -23,7 +23,7 @@ medicalCentersRouter.get('/', validateQuery(medicalCenterListQuery), async (req,
   requirePermission(tenant.permissions, 'medical-centers:read');
   const query = res.locals.validatedQuery as z.infer<typeof medicalCenterListQuery>;
   const where: Prisma.MedicalCenterWhereInput = {
-    ...(query.isActive !== undefined ? { isActive: query.isActive === 'true' } : {}),
+    ...(query.isActive !== undefined && query.isActive !== 'all' ? { isActive: query.isActive === 'true' } : {}),
     ...(query.centerType ? { centerType: query.centerType } : {}),
     ...(query.q ? { OR: [
       { name: { contains: query.q, mode: 'insensitive' } },
@@ -74,7 +74,37 @@ medicalCentersRouter.patch('/:id', validateParams(medicalCenterParams), validate
   res.json(center);
 });
 
-medicalCentersRouter.get('/:id/doctors', validateParams(medicalCenterParams), async (req, res) => {
+function isForeignKeyConflict(error: unknown) {
+  return typeof error === 'object' && error !== null && 'code' in error && (error.code === 'P2003' || error.code === 'P2014');
+}
+
+// Hard delete. Doctors currently working at the center block it; closed
+// (inactive) doctor links are auxiliary history and cascade in the schema.
+medicalCentersRouter.delete('/:id/permanent', validateParams(medicalCenterParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'medical-centers:write');
+  const { id } = res.locals.validatedParams as z.infer<typeof medicalCenterParams>;
+  await withTenant(tenant.organizationId, async (tx) => {
+    const existing = await tx.medicalCenter.findUnique({ where: { id } });
+    if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Centro médico no encontrado.');
+    const doctors = await tx.doctorMedicalCenter.count({ where: { medicalCenterId: id, isActive: true } });
+    if (doctors) {
+      throw new ApiError(409, 'HAS_RELATED_RECORDS', `No se puede borrar: tiene registros relacionados (${doctors} médico${doctors === 1 ? '' : 's'}). Archívalo o bórralos primero.`);
+    }
+    try {
+      await tx.medicalCenter.delete({ where: { organizationId_id: { organizationId: tenant.organizationId, id } } });
+    } catch (error) {
+      if (isForeignKeyConflict(error)) {
+        throw new ApiError(409, 'HAS_RELATED_RECORDS', 'No se puede borrar: tiene registros relacionados. Archívalo o bórralos primero.');
+      }
+      throw error;
+    }
+    await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'medical-center.purge', subjectId: id });
+  });
+  res.status(204).end();
+});
+
+medicalCentersRouter.get('/:id/doctors',validateParams(medicalCenterParams), async (req, res) => {
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'medical-centers:read');
   const { id } = res.locals.validatedParams as z.infer<typeof medicalCenterParams>;

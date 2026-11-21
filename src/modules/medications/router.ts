@@ -39,7 +39,7 @@ medicationsRouter.get('/', validateQuery(medicationListQuery), async (req, res) 
   requirePermission(tenant.permissions, 'medications:read');
   const query = res.locals.validatedQuery as z.infer<typeof medicationListQuery>;
   const where: Prisma.MedicationWhereInput = {
-    archivedAt: query.archived ? { not: null } : null,
+    ...(query.archived === 'all' ? {} : { archivedAt: query.archived === 'true' ? { not: null } : null }),
     ...(query.q ? { OR: [
       { brandName: { contains: query.q, mode: 'insensitive' } },
       { genericName: { contains: query.q, mode: 'insensitive' } },
@@ -299,4 +299,32 @@ medicationsRouter.post('/:id/restore', validateParams(medicationParams), async (
     return restored;
   });
   res.json(medication);
+});
+
+/** Borrado definitivo. Los adjuntos y marcas de stock se van en cascada; los tratamientos lo bloquean (FK Restrict). */
+medicationsRouter.delete('/:id/permanent', validateParams(medicationParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'medications:write');
+  const { id } = res.locals.validatedParams as z.infer<typeof medicationParams>;
+  const inUse = () => new ApiError(409, 'MEDICATION_IN_USE', 'No se puede borrar: tiene registros relacionados (tratamientos). Archívalo o bórralos primero.');
+  let storagePaths: string[];
+  try {
+    storagePaths = await withTenant(tenant.organizationId, async (tx) => {
+      const existing = await tx.medication.findFirst({ where: { id }, select: { id: true } });
+      if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Medication not found');
+      const treatments = await tx.treatment.count({ where: { medicationId: id } });
+      if (treatments > 0) {
+        throw new ApiError(409, 'MEDICATION_IN_USE', `No se puede borrar: tiene registros relacionados (${treatments} ${treatments === 1 ? 'tratamiento' : 'tratamientos'}). Archívalo o bórralos primero.`);
+      }
+      const attachments = await tx.medicationAttachment.findMany({ where: { medicationId: id }, select: { storagePath: true } });
+      await tx.medication.delete({ where: { organizationId_id: { organizationId: tenant.organizationId, id } } });
+      await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'medication.purge', subjectId: id });
+      return attachments.map((attachment) => attachment.storagePath);
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2003' || error.code === 'P2014')) throw inUse();
+    throw error;
+  }
+  await Promise.all(storagePaths.map((path) => removeStoredFile(path)));
+  res.status(204).end();
 });

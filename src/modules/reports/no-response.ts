@@ -62,7 +62,7 @@ const NO_RESPONSE_DEFINITION =
   'que el paciente sí respondió/recogió, aunque nadie registrara una respuesta explícita.';
 const AGE_DAYS_DEFINITION = 'Días transcurridos desde el aviso (Notice) más reciente sin respuesta hasta hoy.';
 const HAS_OPEN_TASK_DEFINITION =
-  'Indica si el paciente tiene al menos una Task con status "open" asociada a él (Task.patientId), sin ' +
+  'Indica si el paciente tiene al menos una Task con status "open" o "in_progress" asociada a él (Task.patientId), sin ' +
   'filtrar por tipo de tarea.';
 
 type FailedNotice = { id: string; patientId: string; cycleId: string; sentAt: Date; status: string };
@@ -147,7 +147,7 @@ noResponseRouter.get('/', validateQuery(reportBaseQuery), async (req, res) => {
     const patientById = new Map(patients.map((p) => [p.id, p]));
 
     const openTasks = pageIds.length
-      ? await tx.task.findMany({ where: { patientId: { in: pageIds }, status: 'open' }, select: { patientId: true } })
+      ? await tx.task.findMany({ where: { patientId: { in: pageIds }, status: { in: ['open', 'in_progress'] } }, select: { patientId: true } })
       : [];
     const hasOpenTask = new Set(openTasks.map((t) => t.patientId));
 

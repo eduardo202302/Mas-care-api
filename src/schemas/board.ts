@@ -14,6 +14,8 @@ export const boardFilterFields = {
   q: z.string().trim().min(1).max(160).optional(),
   expected_from: isoDate.optional(),
   expected_to: isoDate.optional(),
+  closed_from: isoDate.optional(),
+  closed_to: isoDate.optional(),
 };
 
 export const boardQuery = z.object(boardFilterFields).strict();
@@ -76,6 +78,7 @@ export const cycleCloseExternalInput = z.object({
 
 export const eligibleTreatmentsQuery = z.object({
   q: z.string().trim().max(100).optional(),
+  patient_id: z.string().min(1).max(100).optional(),
 }).strict();
 
 const csvIds = z.string().min(1).max(2000).transform((value) => value.split(',').map((id) => id.trim()).filter(Boolean)).pipe(z.array(z.string().min(1)).min(1).max(50));

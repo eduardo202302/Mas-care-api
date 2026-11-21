@@ -124,7 +124,6 @@ const Patient = registry.register('Patient', z.object({
   primaryConditionName: z.string().nullable().optional(),
 }));
 const PatientCreate = registry.register('PatientCreate', patientCreate);
-const PatientDuplicate = registry.register('PatientDuplicate', z.object({ id: z.string(), fullName: z.string(), documentId: z.string().nullable(), phone: z.string().nullable(), primaryBranchId: z.string() }));
 const PatientPatch = registry.register('PatientPatch', patientPatch);
 const PatientListQuery = registry.register('PatientListQuery', patientListQuery);
 const DuplicateCheck = registry.register('PatientDuplicateCheck', duplicateCheck);
@@ -151,7 +150,7 @@ const UserPatch = registry.register('UserPatch', userPatch);
 const OrganizationUser = registry.register('OrganizationUser', z.object({
   id: z.string(), numericId: z.string(), name: z.string(), username: z.string().nullable().optional(), email: z.string().email(),
   phone: z.string().nullable().optional(),
-  createdAt: z.date(), roleId: z.string().nullable().optional(), roleName: z.string().nullable().optional(), memberSince: z.date(),
+  createdAt: z.date(), roleId: z.string().nullable().optional(), roleName: z.string().nullable().optional(), roleActive: z.boolean().nullable().optional(), memberSince: z.date(),
   branches: z.array(z.object({ id: z.string(), name: z.string() })),
   pin: z.string().nullable().optional(),
   pinUpdatedAt: z.date().nullable().optional(),
@@ -166,6 +165,7 @@ const Treatment = registry.register('Treatment', z.object({
   prescriptionGroupId: z.string().nullable(),
   responsibleUserId: z.string().nullable(), dosePerIntake: z.union([z.string(), z.number()]),
   intakesPerDay: z.union([z.string(), z.number()]), quantityPerCycle: z.union([z.string(), z.number()]),
+  deliveredQuantity: z.union([z.string(), z.number()]).nullable(),
   startDate: z.date(), endDate: z.date().nullable(), prescriberName: z.string().nullable(),
   prescriberDoctorId: z.string().nullable(),
   prescriptionExpiresOn: z.date().nullable(), status: z.enum(['active', 'paused', 'finished']),
@@ -422,14 +422,14 @@ registry.registerPath({
   responses: { 200: { description: 'Paginated patients', content: { 'application/json': { schema: z.object({ data: z.array(Patient.extend({ primaryConditionName: z.string().nullable(), treatmentsCount: z.number().int() })), nextCursor: z.string().nullable(), ...pageMeta }) } } }, 403: { description: 'Forbidden', content: { 'application/json': { schema: ErrorResponse } } } },
 });
 registry.registerPath({
-  method: 'post', path: '/api/v1/patients', summary: 'Create a patient and return potential in-organization duplicates', security: [{ cookieAuth: [] }],
+  method: 'post', path: '/api/v1/patients', summary: 'Create a patient; rejects a document or phone already used by another active patient', security: [{ cookieAuth: [] }],
   request: { body: { content: { 'application/json': { schema: PatientCreate } } } },
-  responses: { 201: { description: 'Patient created with possible duplicates', content: { 'application/json': { schema: z.object({ patient: Patient, possibleDuplicates: z.array(PatientDuplicate) }) } } }, 400: { description: 'Invalid request', content: { 'application/json': { schema: ErrorResponse } } }, 403: { description: 'Forbidden', content: { 'application/json': { schema: ErrorResponse } } } },
+  responses: { 201: { description: 'Patient created', content: { 'application/json': { schema: z.object({ patient: Patient }) } } }, 409: { description: 'Document or phone already registered', content: { 'application/json': { schema: ErrorResponse } } }, 400: { description: 'Invalid request', content: { 'application/json': { schema: ErrorResponse } } }, 403: { description: 'Forbidden', content: { 'application/json': { schema: ErrorResponse } } } },
 });
 registry.registerPath({
   method: 'post', path: '/api/v1/patients/check-duplicates', summary: 'Check document or phone duplicates in the active organization', security: [{ cookieAuth: [] }],
   request: { body: { content: { 'application/json': { schema: DuplicateCheck } } } },
-  responses: { 200: { description: 'Possible duplicate patients', content: { 'application/json': { schema: z.object({ data: z.array(PatientDuplicate) }) } } }, 400: { description: 'Invalid request', content: { 'application/json': { schema: ErrorResponse } } } },
+  responses: { 200: { description: 'Which of document/phone are already registered (never the other patient)', content: { 'application/json': { schema: z.object({ fields: z.array(z.enum(['documentId', 'phone'])) }) } } }, 400: { description: 'Invalid request', content: { 'application/json': { schema: ErrorResponse } } } },
 });
 registry.registerPath({
   method: 'get', path: '/api/v1/patients/{id}', summary: 'Get a patient in the active organization', security: [{ cookieAuth: [] }],

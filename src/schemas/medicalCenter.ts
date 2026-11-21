@@ -31,7 +31,7 @@ export const medicalCenterPatch = z.object(medicalCenterFields).partial().strict
 export const medicalCenterParams = z.object({ id: z.string().min(1) });
 export const medicalCenterListQuery = z.object({
   q: z.string().trim().max(100).optional(),
-  isActive: z.enum(['true', 'false']).optional(),
+  isActive: z.enum(['true', 'false', 'all']).optional(),
   centerType: z.enum(medicalCenterTypes).optional(),
   ...pagingFields,
 });

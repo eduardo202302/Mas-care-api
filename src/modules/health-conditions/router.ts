@@ -27,7 +27,7 @@ healthConditionsRouter.get('/', validateQuery(conditionListQuery), async (req, r
   requirePermission(tenant.permissions, 'health-conditions:read');
   const query = res.locals.validatedQuery as z.infer<typeof conditionListQuery>;
   const where: Prisma.HealthConditionWhereInput = {
-    ...(query.isActive !== undefined ? { isActive: query.isActive === 'true' } : {}),
+    ...(query.isActive !== undefined && query.isActive !== 'all' ? { isActive: query.isActive === 'true' } : {}),
     ...(query.q ? { name: { contains: query.q, mode: 'insensitive' } } : {}),
   };
   const { page, rows, skip } = resolvePaging(query);
@@ -96,4 +96,29 @@ healthConditionsRouter.patch('/:id', validateParams(conditionParams), validateBo
   } catch (error) {
     next(error);
   }
+});
+
+/** Borrado definitivo. Si hay pacientes con esta condición registrada se bloquea (son datos clínicos). */
+healthConditionsRouter.delete('/:id/permanent', validateParams(conditionParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'health-conditions:write');
+  const { id } = res.locals.validatedParams as z.infer<typeof conditionParams>;
+  try {
+    await withTenant(tenant.organizationId, async (tx) => {
+      const existing = await tx.healthCondition.findUnique({ where: { id } });
+      if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Condición de salud no encontrada.');
+      const patients = await tx.patientCondition.count({ where: { healthConditionId: id } });
+      if (patients > 0) {
+        throw new ApiError(409, 'CONDITION_IN_USE', `No se puede borrar: tiene registros relacionados (${patients} ${patients === 1 ? 'paciente' : 'pacientes'}). Archívala o bórralos primero.`);
+      }
+      await tx.healthCondition.delete({ where: { organizationId_id: { organizationId: tenant.organizationId, id } } });
+      await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'health-condition.purge', subjectId: id });
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2003' || error.code === 'P2014')) {
+      throw new ApiError(409, 'CONDITION_IN_USE', 'No se puede borrar: tiene registros relacionados. Archívala o bórralos primero.');
+    }
+    throw error;
+  }
+  res.status(204).end();
 });

@@ -11,7 +11,9 @@ import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../infra/validate.js';
 import { record } from '../audit/record.js';
 import {
+  activeTaskStatuses,
   parseTaskFilter,
+  taskCommentCreate,
   taskCreate,
   taskListQuery,
   taskParams,
@@ -33,6 +35,28 @@ const include = {
   assignee: { select: { id: true, name: true, email: true } },
   completer: { select: { id: true, name: true, email: true } },
 } as const;
+
+const eventInclude = { author: { select: { id: true, name: true } } } as const;
+
+async function logEvent(
+  tx: Tx,
+  tenant: NonNullable<Express.Request['tenant']>,
+  taskId: string,
+  type: Prisma.TaskEventUncheckedCreateInput['type'],
+  metadata: Prisma.InputJsonObject = {},
+  body?: string,
+) {
+  await tx.taskEvent.create({
+    data: {
+      organizationId: tenant.organizationId,
+      taskId,
+      type,
+      body: body ?? null,
+      metadata,
+      authorId: tenant.userId,
+    } as Prisma.TaskEventUncheckedCreateInput,
+  });
+}
 
 function dayStart(date = new Date()) {
   return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
@@ -113,7 +137,7 @@ tasksRouter.get('/', validateQuery(taskListQuery), async (req, res) => {
       AND: [
         scope,
         filterWhere,
-        query.status ? { status: query.status } : filter === 'all' ? {} : { status: 'open' },
+        query.status ? { status: { in: query.status } } : filter === 'all' ? {} : { status: { in: [...activeTaskStatuses] } },
         query.branch_id ? { branchId: query.branch_id } : {},
         query.patient_id ? { patientId: query.patient_id } : {},
         query.treatment_id ? { treatmentId: query.treatment_id } : {},
@@ -175,6 +199,45 @@ tasksRouter.get('/:id', validateParams(taskParams), async (req, res) => {
   res.json(task);
 });
 
+tasksRouter.get('/:id/events', validateParams(taskParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'tasks:read');
+  const { id } = res.locals.validatedParams as z.infer<typeof taskParams>;
+  const data = await withTenant(tenant.organizationId, async (tx) => {
+    if (!await findTask(tx, tenant, id)) throw new ApiError(404, 'NOT_FOUND', 'Task not found');
+    return tx.taskEvent.findMany({
+      where: { taskId: id },
+      include: eventInclude,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: 200,
+    });
+  });
+  res.json({ data });
+});
+
+tasksRouter.post('/:id/comments', validateParams(taskParams), validateBody(taskCommentCreate), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'tasks:write');
+  const { id } = res.locals.validatedParams as z.infer<typeof taskParams>;
+  const input = req.body as z.infer<typeof taskCommentCreate>;
+  const event = await withTenant(tenant.organizationId, async (tx) => {
+    if (!await findTask(tx, tenant, id)) throw new ApiError(404, 'NOT_FOUND', 'Task not found');
+    const created = await tx.taskEvent.create({
+      data: {
+        organizationId: tenant.organizationId,
+        taskId: id,
+        type: 'comment',
+        body: input.body,
+        authorId: tenant.userId,
+      } as Prisma.TaskEventUncheckedCreateInput,
+      include: eventInclude,
+    });
+    await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'task.comment', subjectId: id });
+    return created;
+  });
+  res.status(201).json(event);
+});
+
 tasksRouter.patch('/:id', validateParams(taskParams), validateBody(taskPatch), async (req, res) => {
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'tasks:write');
@@ -230,6 +293,24 @@ tasksRouter.patch('/:id', validateParams(taskParams), validateBody(taskPatch), a
         },
       });
     }
+    if (input.status !== undefined && input.status !== current.status) {
+      await logEvent(tx, tenant, id, 'status_changed', { from: current.status, to: input.status });
+    }
+    if (input.due_at && current.dueAt?.getTime() !== input.due_at.getTime()) {
+      await logEvent(tx, tenant, id, 'rescheduled', { from: current.dueAt?.toISOString() ?? null, to: input.due_at.toISOString() });
+    }
+    if (input.assigned_to !== undefined && input.assigned_to !== current.assignedTo) {
+      await logEvent(tx, tenant, id, 'assigned', { from: current.assignee?.name ?? null, to: updated.assignee?.name ?? null });
+    }
+    const changedFields = [
+      input.type !== undefined && input.type !== current.type && 'type',
+      input.title !== undefined && input.title !== current.title && 'title',
+      input.description !== undefined && (input.description ?? null) !== current.description && 'description',
+      input.priority !== undefined && input.priority !== current.priority && 'priority',
+      input.reminder_minutes_before !== undefined && (input.reminder_minutes_before ?? null) !== current.reminderMinutesBefore && 'reminder_minutes_before',
+      input.patient_id !== undefined && links.patientId !== current.patientId && 'patient',
+    ].filter((field): field is string => typeof field === 'string');
+    if (changedFields.length > 0) await logEvent(tx, tenant, id, 'updated', { fields: changedFields });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'task.update', subjectId: id });
     return updated;
   });
@@ -262,6 +343,7 @@ tasksRouter.post('/:id/complete', validateParams(taskParams), async (req, res) =
         authorId: tenant.userId,
       },
     });
+    await logEvent(tx, tenant, id, 'status_changed', { from: current.status, to: 'done' });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'task.complete', subjectId: id });
     return updated;
   });
@@ -279,6 +361,7 @@ tasksRouter.delete('/:id', validateParams(taskParams), async (req, res) => {
       where: { organizationId_id: { organizationId: tenant.organizationId, id } },
       data: { status: 'cancelled', completedAt: null, completedBy: null },
     });
+    if (current.status !== 'cancelled') await logEvent(tx, tenant, id, 'status_changed', { from: current.status, to: 'cancelled' });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'task.cancel', subjectId: id });
   });
   res.status(204).end();

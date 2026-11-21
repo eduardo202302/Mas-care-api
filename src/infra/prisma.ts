@@ -7,7 +7,7 @@ const tenantContext = new AsyncLocalStorage<TenantContext>();
 const tenantModels = new Set([
   'Branch', 'BranchMember', 'Setting', 'AuditLog', 'Patient', 'PatientCaregiver',
   'PatientConsent', 'Medication', 'Treatment', 'RefillCycle', 'Delivery', 'Activity', 'SavedView',
-  'Task', 'MessageTemplate', 'ImportJob', 'Role', 'RoleMenuItem',
+  'Task', 'TaskEvent', 'MessageTemplate', 'ImportJob', 'Role', 'RoleMenuItem',
   'MedicationStockMark', 'Incident', 'OutboxMessage', 'Notice',
   'PatientTransfer', 'PatientTransferTreatment', 'AutomationRule', 'AutomationRun', 'Pipeline', 'PipelineStage', 'CustomProperty', 'WhatsappInbound', 'WhatsappAccount', 'TelegramAccount', 'TelegramLink', 'TelegramLinkToken',
   'Doctor', 'MedicalSpecialty', 'DoctorSpecialty', 'MedicalCenter', 'DoctorMedicalCenter', 'HealthCondition', 'PatientDoctor', 'PatientCondition',

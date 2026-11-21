@@ -23,6 +23,7 @@ import {
   prescriptionDocumentAbsolutePath,
   prescriptionDocumentRelativePath,
   prescriptionDocumentUpload,
+  removeStoredFile,
 } from '../../infra/fileStorage.js';
 import { DEFAULT_ROWS } from '../../infra/pagination.js';
 import { withTenant } from '../../infra/prisma.js';
@@ -286,6 +287,12 @@ export async function treatmentChanges(
   push('dose_per_intake', 'Dosis por toma', String(before.dosePerIntake), String(after.dosePerIntake));
   push('intakes_per_day', 'Tomas por día', String(before.intakesPerDay), String(after.intakesPerDay));
   push('quantity_per_cycle', 'Cantidad por ciclo', String(before.quantityPerCycle), String(after.quantityPerCycle));
+  push(
+    'delivered_quantity',
+    'Cantidad entregada',
+    changeText(before.deliveredQuantity?.toString()),
+    changeText(after.deliveredQuantity?.toString()),
+  );
   push('start_date', 'Fecha de inicio', changeDate(before.startDate), changeDate(after.startDate));
   push('end_date', 'Fecha de fin', changeDate(before.endDate), changeDate(after.endDate));
   push(
@@ -380,7 +387,7 @@ treatmentsRouter.get('/', validateQuery(treatmentListQuery), async (req, res) =>
           ...(query.branch_id ? { branchId: query.branch_id } : {}),
           ...(query.responsible_user_id ? { responsibleUserId: query.responsible_user_id } : {}),
           ...(query.prescription_group_id ? { prescriptionGroupId: query.prescription_group_id } : {}),
-          ...(query.status ? { status: query.status } : {}),
+          ...(query.status && query.status !== 'all' ? { status: query.status } : {}),
           ...(contains
             ? {
               OR: [
@@ -592,7 +599,7 @@ export async function createTreatment(tx: Tx, tenant: NonNullable<Express.Reques
     const settings = await settingFor(tx, tenant.organizationId);
     const coverageEndOn = calculateCoverageEndOn({
       startDate,
-      quantityPerCycle: input.quantity_per_cycle,
+      quantityPerCycle: input.quantity_per_cycle * (input.delivered_quantity ?? 1),
       dosePerIntake: input.dose_per_intake,
       intakesPerDay: input.intakes_per_day,
     });
@@ -611,6 +618,7 @@ export async function createTreatment(tx: Tx, tenant: NonNullable<Express.Reques
         dosePerIntake: input.dose_per_intake,
         intakesPerDay: input.intakes_per_day,
         quantityPerCycle: input.quantity_per_cycle,
+        deliveredQuantity: input.delivered_quantity ?? 1,
         startDate,
         endDate,
         prescriberDoctorId: prescriber.id,
@@ -713,6 +721,7 @@ treatmentsRouter.patch('/:id', validateParams(treatmentParams), validateBody(tre
         dosePerIntake: input.dose_per_intake,
         intakesPerDay: input.intakes_per_day,
         quantityPerCycle: input.quantity_per_cycle,
+        deliveredQuantity: input.delivered_quantity,
         startDate: input.start_date ? startDate : undefined,
         endDate: input.end_date === undefined ? undefined : endDate,
         prescriberName: prescriber ? prescriber.name : input.prescriber_name,
@@ -727,6 +736,7 @@ treatmentsRouter.patch('/:id', validateParams(treatmentParams), validateBody(tre
     const scheduleChanged = input.dose_per_intake !== undefined
       || input.intakes_per_day !== undefined
       || input.quantity_per_cycle !== undefined
+      || input.delivered_quantity !== undefined
       || input.start_date !== undefined;
     if (scheduleChanged && !existing.coverageManuallyAdjusted) {
       const lastDelivery = await tx.delivery.findFirst({
@@ -735,7 +745,9 @@ treatmentsRouter.patch('/:id', validateParams(treatmentParams), validateBody(tre
       });
       const coverageEndOn = calculateCoverageEndOn({
         startDate,
-        quantityPerCycle: input.quantity_per_cycle ?? existing.quantityPerCycle.toString(),
+        quantityPerCycle:
+          Number(input.quantity_per_cycle ?? existing.quantityPerCycle.toString())
+          * Number((input.delivered_quantity === undefined ? existing.deliveredQuantity : input.delivered_quantity) ?? 1),
         dosePerIntake: input.dose_per_intake ?? existing.dosePerIntake.toString(),
         intakesPerDay: input.intakes_per_day ?? existing.intakesPerDay.toString(),
         lastDeliveryOn: lastDelivery?.deliveredOn ?? null,
@@ -866,6 +878,44 @@ treatmentsRouter.post('/:id/resume', validateParams(treatmentParams), async (req
     return presentOne(tx, updated);
   });
   res.json(result);
+});
+
+/**
+ * Borrado definitivo. Ciclos de reposición, entregas, horarios y registros de dosis, compras externas,
+ * movimientos de inventario, actividades, traslados y adjuntos se van con el tratamiento; tareas, incidentes
+ * y avisos solo pierden la referencia. Si algo más lo referencia con restricción, responde 409.
+ */
+treatmentsRouter.delete('/:id/permanent', validateParams(treatmentParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'treatments:manage');
+  const { id } = res.locals.validatedParams as z.infer<typeof treatmentParams>;
+  let storagePaths: string[];
+  try {
+    storagePaths = await withTenant(tenant.organizationId, async (tx) => {
+      const existing = await findTreatment(tx, tenant, id);
+      if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found');
+      const schedules = await tx.doseSchedule.findMany({
+        where: { treatmentId: id, authorizationDocumentPath: { not: null } },
+        select: { authorizationDocumentPath: true },
+      });
+      // Las entregas apuntan al ciclo con FK Restrict: se borran antes que los ciclos.
+      await tx.delivery.deleteMany({ where: { treatmentId: id } });
+      await tx.refillCycle.deleteMany({ where: { treatmentId: id } });
+      await tx.treatment.delete({ where: { organizationId_id: { organizationId: tenant.organizationId, id } } });
+      await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.purge', subjectId: id });
+      return [
+        ...(existing.prescriptionDocumentPath ? [existing.prescriptionDocumentPath] : []),
+        ...schedules.flatMap((schedule) => (schedule.authorizationDocumentPath ? [schedule.authorizationDocumentPath] : [])),
+      ];
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2003' || error.code === 'P2014')) {
+      throw new ApiError(409, 'TREATMENT_IN_USE', 'No se puede borrar: tiene registros relacionados que lo impiden. Finalízalo o pausa el tratamiento en su lugar.');
+    }
+    throw error;
+  }
+  await Promise.all(storagePaths.map((path) => removeStoredFile(path)));
+  res.status(204).end();
 });
 
 treatmentsRouter.post('/:id/adjust-coverage', validateParams(treatmentParams), validateBody(coverageAdjustInput), async (req, res) => {
@@ -1041,7 +1091,7 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
     // due: nothing left to replenish, so no new cycle is opened (it would be a "Por
     // avisar" card for a reposición that will never happen).
     const treatmentEnds = updated.endDate !== null && updated.endDate.getTime() <= coverageEndOn.getTime();
-    const nextCycle = treatmentEnds ? null : await tx.refillCycle.create({
+    const nextCycle = treatmentEnds || !input.open_next_cycle ? null : await tx.refillCycle.create({
       data: {
         organizationId: tenant.organizationId,
         treatmentId: id,
@@ -1299,9 +1349,6 @@ treatmentsRouter.post('/:id/dose-schedules', validateParams(treatmentParams), au
     if (!treatment) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found');
     const current = await activeDoseSchedule(tx, id);
     const isChange = Boolean(current);
-    if (isChange && (!input.authorized_by || !input.authorization_note)) {
-      throw new ApiError(400, 'AUTHORIZATION_REQUIRED', 'Cambiar la dosis de un tratamiento con horario activo requiere authorized_by y authorization_note');
-    }
     const effectiveFrom = dateOnly(input.effective_from);
     if (current && effectiveFrom.getTime() <= toDateOnly(current.effectiveFrom).getTime()) {
       throw new ApiError(400, 'INVALID_DATE', 'effective_from debe ser posterior al inicio de la versión activa');

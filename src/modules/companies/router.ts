@@ -9,6 +9,7 @@ import { ApiError } from '../../infra/errors.js';
 import { generatePin } from '../../infra/pin-crypto.js';
 import { companyLinks, normalizeDomain } from '../../domain/company.js';
 import { companyLinkToken } from '../../infra/company-link.js';
+import { ensureMasterMembership } from './membership.js';
 import { isPlatformOwner } from '../../domain/platform-owner.js';
 import {
   companyCreate,
@@ -129,14 +130,21 @@ companiesRouter.use(async (req, res, next) => {
 companiesRouter.get('/', async (req, res, next) => {
   try {
     const query = companyListQuery.parse(req.query);
-    const where: Prisma.OrganizationWhereInput | undefined = query.q
+    // 'all' (or no value) lists active and inactive companies together.
+    const statusFilter = query.status && query.status !== 'all' ? { status: query.status } : null;
+    const where: Prisma.OrganizationWhereInput | undefined = query.q || statusFilter
       ? {
-          OR: [
-            { name: { contains: query.q, mode: 'insensitive' } },
-            { email: { contains: query.q, mode: 'insensitive' } },
-            { domain: { contains: query.q, mode: 'insensitive' } },
-            { pin: { contains: query.q } },
-          ],
+          ...(statusFilter ?? {}),
+          ...(query.q
+            ? {
+                OR: [
+                  { name: { contains: query.q, mode: 'insensitive' } },
+                  { email: { contains: query.q, mode: 'insensitive' } },
+                  { domain: { contains: query.q, mode: 'insensitive' } },
+                  { pin: { contains: query.q } },
+                ],
+              }
+            : {}),
         }
       : undefined;
     const { page, rows, skip } = resolvePaging(query);
@@ -233,6 +241,7 @@ companiesRouter.post('/', async (req, res, next) => {
       }
       throw error;
     }
+    await ensureMasterMembership(company.id, (res.locals.platformOwner as { id: string }).id);
     res.status(201).json(present(company));
   } catch (error) {
     next(error);

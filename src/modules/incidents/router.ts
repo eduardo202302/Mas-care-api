@@ -47,6 +47,13 @@ async function findIncident(tx: Tx, tenant: Tenant, id: string) {
   });
 }
 
+/** Una incidencia que ya salió de 'new' no puede volver a ese estado. */
+function assertNotBackToNew(current: string, next: string | undefined) {
+  if (next === 'new' && current !== 'new') {
+    throw new ApiError(409, 'INCIDENT_CANNOT_REVERT_TO_NEW', 'Una incidencia que ya está en curso no puede volver a "Nueva"');
+  }
+}
+
 async function assertMember(tx: Tx, organizationId: string, userId?: string | null) {
   if (!userId) return;
   const member = await tx.member.findFirst({ where: { organizationId, userId }, select: { id: true } });
@@ -187,6 +194,7 @@ incidentsRouter.patch('/:id', validateParams(incidentParams), validateBody(incid
     const existing = await findIncident(tx, tenant, id);
     if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Incident not found');
     if (existing.status === 'resolved') throw new ApiError(409, 'INCIDENT_CLOSED', 'Resolved incidents cannot be edited');
+    assertNotBackToNew(existing.status, input.status);
     await assertRefs(tx, tenant, input);
     const updated = await tx.incident.update({
       where: { organizationId_id: { organizationId: tenant.organizationId, id } },
@@ -225,6 +233,7 @@ incidentsRouter.post('/:id/move', validateParams(incidentParams), validateBody(i
       throw new ApiError(400, 'RESOLVE_ENDPOINT_REQUIRED', 'Incidents are resolved through POST /incidents/:id/resolve');
     }
     if (existing.status === 'resolved') throw new ApiError(409, 'INCIDENT_CLOSED', 'Resolved incidents cannot be moved');
+    assertNotBackToNew(existing.status, input.to_status);
 
     const cards = await tx.incident.findMany({
       where: { branchId: existing.branchId, status: input.to_status, id: { not: existing.id } },

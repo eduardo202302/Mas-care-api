@@ -13,6 +13,7 @@ export const specialtyPatch = z.object(specialtyFields).partial().strict()
 export const specialtyParams = z.object({ id: z.string().min(1) });
 export const specialtyListQuery = z.object({
   q: z.string().trim().max(100).optional(),
-  isActive: z.enum(['true', 'false']).optional(),
+  /** 'all' = activas e inactivas (sin filtrar). */
+  isActive: z.enum(['true', 'false', 'all']).optional(),
   ...pagingFields,
 });

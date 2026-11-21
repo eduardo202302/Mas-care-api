@@ -41,7 +41,8 @@ export const patientListQuery = z.object({
   q: z.string().trim().max(100).optional(),
   branchId: z.string().optional(),
   responsibleUserId: z.string().optional(),
-  archived: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  /** 'false' (por defecto) = activos, 'true' = archivados, 'all' = todos. */
+  archived: z.enum(['true', 'false', 'all']).default('false'),
   limit: z.coerce.number().int().min(1).max(100).optional(),
   cursor: z.string().optional(),
   sort: patientSort.optional(),

@@ -232,8 +232,13 @@ describe.skipIf(!enabled)('phase 1.3 daily operations', () => {
       patient_id: patientId, treatment_id: treatment.id,
     }).expect(201);
     const overdueTask = await owner.post('/api/v1/tasks').send({
-      type: 'renew_prescription', title: `Renew ${suffix}`, due_at: addDays(-1).toISOString(), patient_id: patientId,
+      type: 'renew_prescription', title: `Renew ${suffix}`, due_at: addDays(1).toISOString(), patient_id: patientId,
     }).expect(201);
+    // La API rechaza fechas pasadas: se envejece la tarea directo en BD para probar el filtro "vencidas".
+    await withTenant(context.organization.id, (tx) => tx.task.update({
+      where: { organizationId_id: { organizationId: context.organization.id, id: overdueTask.body.id } },
+      data: { dueAt: addDays(-1) },
+    }));
     const upcomingTask = await owner.post('/api/v1/tasks').send({
       type: 'prepare_delivery', title: `Prepare ${suffix}`, due_at: addDays(2).toISOString(), patient_id: patientId,
     }).expect(201);
@@ -257,13 +262,19 @@ describe.skipIf(!enabled)('phase 1.3 daily operations', () => {
     await owner.post(`/api/v1/tasks/${overdueTask.body.id}/complete`).expect(200)
       .expect(({ body }) => expect(body.status).toBe('done'));
 
-    const unlinked = await owner.post('/api/v1/tasks').send({ type: 'other', title: `Unlinked ${suffix}` }).expect(201);
+    await owner.post('/api/v1/tasks').send({ type: 'other', title: `No due ${suffix}` }).expect(400);
+    await owner.post('/api/v1/tasks').send({ type: 'other', title: `Past ${suffix}`, due_at: addDays(-2).toISOString() }).expect(400);
+    await owner.patch(`/api/v1/tasks/${todayTask.body.id}`).send({ title: `Edited ${suffix}`, due_at: addDays(3).toISOString() }).expect(200)
+      .expect(({ body }) => expect(body.title).toBe(`Edited ${suffix}`));
+    await owner.patch(`/api/v1/tasks/${todayTask.body.id}`).send({ due_at: addDays(-2).toISOString() }).expect(400);
+    await owner.patch(`/api/v1/tasks/${todayTask.body.id}`).send({ due_at: null }).expect(400);
+    const unlinked = await owner.post('/api/v1/tasks').send({ type: 'other', title: `Unlinked ${suffix}`, due_at: addDays(1).toISOString() }).expect(201);
     await owner.post(`/api/v1/tasks/${unlinked.body.id}/complete`).expect(409)
       .expect(({ body }) => expect(body.error.code).toBe('TASK_WITHOUT_PATIENT'));
     await owner.patch(`/api/v1/tasks/${unlinked.body.id}`).send({ status: 'done' }).expect(409);
 
-    await operator.post('/api/v1/tasks').send({ type: 'other', title: `Operator ${suffix}` }).expect(201);
-    await readOnly.post('/api/v1/tasks').send({ type: 'other', title: `Read only ${suffix}` }).expect(403);
+    await operator.post('/api/v1/tasks').send({ type: 'other', title: `Operator ${suffix}`, due_at: addDays(1).toISOString() }).expect(201);
+    await readOnly.post('/api/v1/tasks').send({ type: 'other', title: `Read only ${suffix}`, due_at: addDays(1).toISOString() }).expect(403);
     await readOnly.get('/api/v1/tasks').expect(200);
 
     await owner.delete(`/api/v1/tasks/${upcomingTask.body.id}`).expect(204);
@@ -367,7 +378,7 @@ describe.skipIf(!enabled)('phase 1.3 daily operations', () => {
     const suffix = crypto.randomUUID();
     const branch = await createBranch(ownerA, `Isolation branch ${suffix}`);
     const { patientId, treatment } = await createTreatment(ownerA, contextA, suffix, { branchId: branch.id });
-    const task = await ownerA.post('/api/v1/tasks').send({ type: 'call', title: `Isolation ${suffix}`, patient_id: patientId }).expect(201);
+    const task = await ownerA.post('/api/v1/tasks').send({ type: 'call', title: `Isolation ${suffix}`, due_at: addDays(1).toISOString(), patient_id: patientId }).expect(201);
     const template = await ownerA.post('/api/v1/message-templates').send({ channel: 'call', name: `Isolation ${suffix}`, body: 'Hola.' }).expect(201);
     const importJob = await withTenant(contextA.organization.id, (tx) => tx.importJob.create({
       data: {

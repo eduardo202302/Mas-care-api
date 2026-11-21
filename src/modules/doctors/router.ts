@@ -36,7 +36,7 @@ doctorsRouter.get('/', validateQuery(doctorListQuery), async (req, res) => {
   requirePermission(tenant.permissions, 'doctors:read');
   const query = res.locals.validatedQuery as z.infer<typeof doctorListQuery>;
   const where: Prisma.DoctorWhereInput = {
-    ...(query.isActive !== undefined ? { isActive: query.isActive === 'true' } : {}),
+    ...(query.isActive !== undefined && query.isActive !== 'all' ? { isActive: query.isActive === 'true' } : {}),
     ...(query.specialtyId ? { specialties: { some: { specialtyId: query.specialtyId } } } : {}),
     ...(query.medicalCenterId ? { medicalCenters: { some: { medicalCenterId: query.medicalCenterId, isActive: true } } } : {}),
     ...(query.q ? { OR: [
@@ -118,7 +118,47 @@ doctorsRouter.patch('/:id', validateParams(doctorParams), validateBody(doctorPat
   }
 });
 
-doctorsRouter.get('/:id/patients', validateParams(doctorParams), async (req, res) => {
+function isForeignKeyConflict(error: unknown) {
+  return typeof error === 'object' && error !== null && 'code' in error && (error.code === 'P2003' || error.code === 'P2014');
+}
+
+// Hard delete. Specialty/center links are auxiliary and cascade in the schema;
+// patient links and prescribed treatments are clinical history, so they block.
+doctorsRouter.delete('/:id/permanent', validateParams(doctorParams), async (req, res, next) => {
+  try {
+    const tenant = req.tenant!;
+    requirePermission(tenant.permissions, 'doctors:write');
+    const { id } = res.locals.validatedParams as z.infer<typeof doctorParams>;
+    await withTenant(tenant.organizationId, async (tx) => {
+      await findDoctorOrThrow(tx, id);
+      const [patients, treatments] = await Promise.all([
+        tx.patientDoctor.count({ where: { doctorId: id } }),
+        tx.treatment.count({ where: { prescriberDoctorId: id } }),
+      ]);
+      const related = [
+        patients ? `${patients} paciente${patients === 1 ? '' : 's'}` : null,
+        treatments ? `${treatments} tratamiento${treatments === 1 ? '' : 's'}` : null,
+      ].filter(Boolean);
+      if (related.length) {
+        throw new ApiError(409, 'HAS_RELATED_RECORDS', `No se puede borrar: tiene registros relacionados (${related.join(', ')}). Archívalo o bórralos primero.`);
+      }
+      try {
+        await tx.doctor.delete({ where: { organizationId_id: { organizationId: tenant.organizationId, id } } });
+      } catch (error) {
+        if (isForeignKeyConflict(error)) {
+          throw new ApiError(409, 'HAS_RELATED_RECORDS', 'No se puede borrar: tiene registros relacionados. Archívalo o bórralos primero.');
+        }
+        throw error;
+      }
+      await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'doctor.purge', subjectId: id });
+    });
+    res.status(204).end();
+  } catch (error) {
+    next(error);
+  }
+});
+
+doctorsRouter.get('/:id/patients',validateParams(doctorParams), async (req, res) => {
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'doctors:read');
   const { id } = res.locals.validatedParams as z.infer<typeof doctorParams>;

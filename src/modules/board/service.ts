@@ -287,13 +287,27 @@ export async function baseWhere(
   return { AND: and };
 }
 
-export function columnWhere(column: BoardColumn, base: Prisma.RefillCycleWhereInput, today = todayOnly()): Prisma.RefillCycleWhereInput {
+/** Entregado/No entregado muestra solo lo cerrado hoy, salvo que se pida un rango de fechas de cierre. */
+export function closedWindow(filters: { closed_from?: string | undefined; closed_to?: string | undefined }, today: Date): Prisma.DateTimeFilter {
+  if (!filters.closed_from && !filters.closed_to) return { gte: today };
+  return {
+    ...(filters.closed_from ? { gte: dateOnly(filters.closed_from) } : {}),
+    ...(filters.closed_to ? { lt: addDays(dateOnly(filters.closed_to), 1) } : {}),
+  };
+}
+
+export function columnWhere(
+  column: BoardColumn,
+  base: Prisma.RefillCycleWhereInput,
+  today = todayOnly(),
+  closedAt: Prisma.DateTimeFilter = { gte: today },
+): Prisma.RefillCycleWhereInput {
   if (column === 'closed') {
     return {
       AND: [
         base,
         { status: { in: ['delivered', 'not_picked_up'] } },
-        { closedAt: { gte: subtractDays(today, 7) } },
+        { closedAt },
       ],
     };
   }
@@ -315,7 +329,7 @@ export async function boardData(
     const context = derivedContext(settings, today);
     const base = await baseWhere(tx, tenant, filters, context);
     const columns = await Promise.all(boardColumns.map(async (column) => {
-      const where = columnWhere(column, base, today);
+      const where = columnWhere(column, base, today, closedWindow(filters, today));
       const [count, dueToday, overdue, dueSoon, rows] = await Promise.all([
         tx.refillCycle.count({ where }),
         tx.refillCycle.count({ where: { AND: [where, { expectedOn: { lte: today } }] } }),
@@ -360,7 +374,7 @@ export async function columnData(
     const today = todayOnly();
     const context = derivedContext(settings, today);
     const base = await baseWhere(tx, tenant, query, context);
-    const where = columnWhere(column, base, today);
+    const where = columnWhere(column, base, today, closedWindow(query, today));
     const rows = await tx.refillCycle.findMany({
       where,
       include: cardInclude,
@@ -451,7 +465,7 @@ export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQ
     const base = { AND: [await baseWhere(tx, tenant, query, context), ...tableExtraWhere(query), ...stage, ...(custom ? [{ treatment: { is: { customValues: custom as Prisma.JsonFilter<'Treatment'> } } }] : [])] };
     /**
      * Without an explicit status the table mirrors the board exactly: the four
-     * open columns plus the pickup outcomes closed during the last 7 days.
+     * open columns plus the pickup outcomes closed today.
      */
     const where: Prisma.RefillCycleWhereInput = query.status
       ? { AND: [base, { status: query.status }] }
@@ -463,7 +477,7 @@ export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQ
               { status: { in: ['to_notify', 'notified', 'confirmed', 'prepared'] } },
               {
                 status: { in: ['delivered', 'not_picked_up'] },
-                closedAt: { gte: subtractDays(today, 7) },
+                closedAt: closedWindow(query, today),
               },
             ],
           },

@@ -13,6 +13,7 @@ export const conditionPatch = z.object(conditionFields).partial().strict()
 export const conditionParams = z.object({ id: z.string().min(1) });
 export const conditionListQuery = z.object({
   q: z.string().trim().max(100).optional(),
-  isActive: z.enum(['true', 'false']).optional(),
+  /** 'all' = activas e inactivas (sin filtrar). */
+  isActive: z.enum(['true', 'false', 'all']).optional(),
   ...pagingFields,
 });

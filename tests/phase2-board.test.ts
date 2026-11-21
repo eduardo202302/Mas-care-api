@@ -365,6 +365,9 @@ describe.skipIf(!enabled)('phase 2 board, stock and incidents', () => {
       branch_id: opTreatment.branchId, type: 'patient_reported', patient_id: opTreatment.patientId, description: 'Operator incident',
     }).expect(201);
     await operator.agent.post(`/api/v1/incidents/${opIncident.body.id}/move`).send({ to_status: 'in_progress' }).expect(200);
+    await operator.agent.post(`/api/v1/incidents/${opIncident.body.id}/move`).send({ to_status: 'new' }).expect(409)
+      .expect(({ body }) => expect(body.error.code).toBe('INCIDENT_CANNOT_REVERT_TO_NEW'));
+    await operator.agent.patch(`/api/v1/incidents/${opIncident.body.id}`).send({ status: 'new' }).expect(409);
     await operator.agent.post(`/api/v1/incidents/${opIncident.body.id}/resolve`).send({ resolution: 'x' }).expect(403);
     await operator.agent.patch(`/api/v1/cycles/${opCycle.id}/expected-on`).send({ expected_on: iso(addDays(5)), expected_version: opCycle.version + 1 }).expect(403);
 

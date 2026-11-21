@@ -48,7 +48,7 @@ export async function doseReminders(options: { now?: Date; organizationId?: stri
           const links = { patientId: treatment.patientId, treatmentId };
           const oldestOverdueMs = now.getTime() - logs[0]!.scheduledFor.getTime();
 
-          const existingTask = await tx.task.findFirst({ where: { treatmentId, type: 'dose_followup', status: 'open' }, select: { id: true } });
+          const existingTask = await tx.task.findFirst({ where: { treatmentId, type: 'dose_followup', status: { in: ['open', 'in_progress'] } }, select: { id: true } });
           if (!existingTask) {
             await tx.task.create({
               data: {

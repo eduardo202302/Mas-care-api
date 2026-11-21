@@ -41,7 +41,7 @@ registerRouter.get('/company/:token', async (req, res, next) => {
 
 const registration = z.object({
   name: z.string().trim().min(1).max(120),
-  username: z.string().trim().min(3).max(40).regex(/^[a-zA-Z0-9_.-]+$/, 'Solo letras, números, puntos, guiones y guiones bajos.'),
+  username: z.string().trim().min(3).max(40).regex(/^[a-zA-Z0-9_. -]+$/, 'Solo letras, números, espacios, puntos, guiones y guiones bajos.'),
   email: z.string().trim().toLowerCase().email().max(254),
   phone: z.string().trim().min(7).max(20).optional(),
   password: z.string().min(8).max(128),

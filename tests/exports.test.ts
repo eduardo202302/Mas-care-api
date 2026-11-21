@@ -34,7 +34,7 @@ describe.skipIf(!enabled)('exports', () => {
   it('exports medications as XLSX and rejects unknown columns', async () => {
     const { agent } = await login('owner');
     await agent.post('/api/v1/medications').send({ genericName: 'Fictional export med', presentation: '10 mg' }).expect(201);
-    const res = await agent.post('/api/v1/exports/medications').send({ format: 'xlsx', columns: ['id', 'presentation'] }).buffer().parse((r, cb) => {
+    const res = await agent.post('/api/v1/exports/medications').send({ format: 'xlsx', columns: ['numericId', 'presentation'] }).buffer().parse((r, cb) => {
       const chunks: Buffer[] = []; r.on('data', (c: Buffer) => chunks.push(c)); r.on('end', () => cb(null, Buffer.concat(chunks)));
     }).expect(200);
     expect((res.body as Buffer).subarray(0, 2).toString()).toBe('PK');
@@ -43,7 +43,7 @@ describe.skipIf(!enabled)('exports', () => {
 
   it('denies export to roles without export:csv', async () => {
     const { agent } = await login('operator');
-    await agent.post('/api/v1/exports/patients').send({ format: 'csv', columns: ['id'] }).expect(403);
+    await agent.post('/api/v1/exports/patients').send({ format: 'csv', columns: ['numericId'] }).expect(403);
   });
 });
 

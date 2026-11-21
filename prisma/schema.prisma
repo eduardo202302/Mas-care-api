@@ -542,8 +542,17 @@ enum TaskPriority {
   urgent
 }
 
+enum TaskEventType {
+  comment
+  status_changed
+  rescheduled
+  assigned
+  updated
+}
+
 enum TaskStatus {
   open
+  in_progress
   done
   cancelled
 }
@@ -573,6 +582,7 @@ model Treatment {
   dosePerIntake            Decimal                    @map("dose_per_intake") @db.Decimal(8, 3)
   intakesPerDay            Decimal                    @map("intakes_per_day") @db.Decimal(6, 3)
   quantityPerCycle         Decimal                    @map("quantity_per_cycle") @db.Decimal(10, 2)
+  deliveredQuantity        Decimal?                   @map("delivered_quantity") @db.Decimal(10, 2)
   startDate                DateTime                   @map("start_date") @db.Date
   endDate                  DateTime?                  @map("end_date") @db.Date
   prescriberName           String?                    @map("prescriber_name")
@@ -1273,6 +1283,7 @@ model Task {
   cycle                 RefillCycle? @relation(fields: [cycleId], references: [id], onDelete: SetNull)
   assignee              User?        @relation("TaskAssignee", fields: [assignedTo], references: [id], onDelete: SetNull)
   completer             User?        @relation("TaskCompletedBy", fields: [completedBy], references: [id], onDelete: SetNull)
+  events                TaskEvent[]
   numericId             BigInt       @unique @default(dbgenerated("nextval('global_numeric_id_seq'::regclass)")) @map("numeric_id")
 
   @@unique([organizationId, id])
@@ -1281,6 +1292,23 @@ model Task {
   @@index([organizationId, treatmentId])
   @@index([organizationId, assignedTo, status])
   @@map("tasks")
+}
+
+model TaskEvent {
+  id             String        @id @default(cuid())
+  organizationId String        @map("organization_id")
+  taskId         String        @map("task_id")
+  type           TaskEventType
+  body           String?       @db.Text
+  metadata       Json          @default("{}")
+  authorId       String?       @map("author_id")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  task           Task          @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  author         User?         @relation("TaskEventAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, taskId, createdAt])
+  @@map("task_events")
 }
 
 model MessageTemplate {
@@ -1387,6 +1415,7 @@ model User {
   savedViews                SavedView[]
   assignedTasks             Task[]                @relation("TaskAssignee")
   completedTasks            Task[]                @relation("TaskCompletedBy")
+  taskEvents                TaskEvent[]           @relation("TaskEventAuthor")
   importJobs                ImportJob[]
   passwordResetPins         PasswordResetPin[]
   stockMarksReviewed        MedicationStockMark[] @relation("StockMarkReviewer")
@@ -1555,6 +1584,7 @@ model Member {
   role           String       @default("member")
   roleId         String?
   roleRef        Role?        @relation(fields: [roleId], references: [id], onDelete: SetNull)
+  isActive       Boolean      @default(true) @map("is_active")
   createdAt      DateTime
   numericId      BigInt       @unique @default(dbgenerated("nextval('global_numeric_id_seq'::regclass)")) @map("numeric_id")
 

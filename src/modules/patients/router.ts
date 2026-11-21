@@ -32,12 +32,28 @@ const nonEmpty = <T extends object>(value: T) => Object.fromEntries(Object.entri
 function isUniqueConflict(error: unknown) {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'P2002';
 }
-const duplicateWhere = (input: { documentId?: string | null | undefined; phone?: string | null | undefined }): Prisma.PatientWhereInput => ({
-  OR: [
-    ...(input.documentId ? [{ documentId: input.documentId }] : []),
-    ...(input.phone ? [{ phone: input.phone }] : []),
-  ],
-});
+const DUPLICATE_MESSAGES = {
+  documentId: 'Ya existe un paciente con este documento.',
+  phone: 'Ya existe un paciente con este teléfono.',
+} as const;
+/** Which of document/phone already belong to another active patient of the organization. Never exposes who. */
+async function findDuplicateFields(
+  tx: Prisma.TransactionClient,
+  organizationId: string,
+  input: { documentId?: string | null | undefined; phone?: string | null | undefined },
+  excludeId?: string,
+) {
+  const base = { organizationId, archivedAt: null, ...(excludeId ? { NOT: { id: excludeId } } : {}) };
+  const [byDocument, byPhone] = await Promise.all([
+    input.documentId ? tx.patient.findFirst({ where: { ...base, documentId: input.documentId }, select: { id: true } }) : null,
+    input.phone ? tx.patient.findFirst({ where: { ...base, phone: input.phone }, select: { id: true } }) : null,
+  ]);
+  return [...(byDocument ? ['documentId' as const] : []), ...(byPhone ? ['phone' as const] : [])];
+}
+function assertNoDuplicates(fields: ('documentId' | 'phone')[]) {
+  if (!fields.length) return;
+  throw new ApiError(409, 'PATIENT_DUPLICATE', fields.length === 2 ? 'Ya existe un paciente con este documento y teléfono.' : DUPLICATE_MESSAGES[fields[0]!], Object.fromEntries(fields.map((field) => [field, DUPLICATE_MESSAGES[field]])));
+}
 const assertResponsibleMember = async (tx: Prisma.TransactionClient, organizationId: string, userId?: string | null) => {
   if (!userId) return;
   const member = await tx.member.findFirst({ where: { organizationId, userId }, select: { id: true } });
@@ -135,7 +151,7 @@ patientsRouter.get('/', validateQuery(patientListQuery), async (req, res) => {
   const query = res.locals.validatedQuery as z.infer<typeof patientListQuery>;
   const result = await withTenant(tenant.organizationId, async (tx) => {
     const filters: Prisma.PatientWhereInput = {
-      archivedAt: query.archived ? { not: null } : null,
+      ...(query.archived === 'all' ? {} : { archivedAt: query.archived === 'true' ? { not: null } : null }),
       ...(query.branchId ? { primaryBranchId: query.branchId } : {}),
       ...(query.responsibleUserId ? { responsibleUserId: query.responsibleUserId } : {}),
       ...dateFilters(query),
@@ -175,18 +191,12 @@ patientsRouter.post('/check-duplicates', validateBody(duplicateCheck), async (re
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'patients:write');
   const input = req.body as z.infer<typeof duplicateCheck>;
-  const matches = await withTenant(tenant.organizationId, async (tx) => {
-    const where = await patientWhere(tx, tenant, { ...duplicateWhere(input), archivedAt: null });
-    const data = await tx.patient.findMany({
-      where,
-      select: { id: true, fullName: true, documentId: true, phone: true, primaryBranchId: true },
-      take: 10,
-      orderBy: { createdAt: 'desc' },
-    });
+  const fields = await withTenant(tenant.organizationId, async (tx) => {
+    const found = await findDuplicateFields(tx, tenant.organizationId, input);
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'patient.duplicates_check' });
-    return data;
+    return found;
   });
-  res.json({ data: matches });
+  res.json({ fields });
 });
 
 patientsRouter.post('/', validateBody(patientCreate), async (req, res) => {
@@ -196,11 +206,7 @@ patientsRouter.post('/', validateBody(patientCreate), async (req, res) => {
   const result = await withTenant(tenant.organizationId, async (tx) => {
     if (!await canAccessBranch(tx, tenant, input.primaryBranchId)) throw new ApiError(404, 'NOT_FOUND', 'Branch not found');
     await assertResponsibleMember(tx, tenant.organizationId, input.responsibleUserId);
-    const possibleDuplicates = await tx.patient.findMany({
-      where: await patientWhere(tx, tenant, { ...duplicateWhere(input), archivedAt: null }),
-      select: { id: true, fullName: true, documentId: true, phone: true, primaryBranchId: true },
-      take: 10,
-    });
+    assertNoDuplicates(await findDuplicateFields(tx, tenant.organizationId, input));
     const { birthDate, customValues, ...rest } = input;
     const resolvedValues = await resolveCustomValues(tx, 'patient', customValues, {}, 'create');
     const patient = await tx.patient.create({
@@ -216,7 +222,7 @@ patientsRouter.post('/', validateBody(patientCreate), async (req, res) => {
       data: { organizationId: tenant.organizationId, patientId: patient.id, type: 'patient_created', body: '', authorId: tenant.userId },
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'patient.create', subjectId: patient.id });
-    return { patient, possibleDuplicates };
+    return { patient };
   });
   res.status(201).json(result);
 });
@@ -254,6 +260,10 @@ patientsRouter.patch('/:id', validateParams(patientParams), validateBody(patient
       throw new ApiError(404, 'NOT_FOUND', 'Branch not found');
     }
     await assertResponsibleMember(tx, tenant.organizationId, input.responsibleUserId);
+    assertNoDuplicates(await findDuplicateFields(tx, tenant.organizationId, {
+      documentId: input.documentId && input.documentId !== existing.documentId ? input.documentId : undefined,
+      phone: input.phone && input.phone !== existing.phone ? input.phone : undefined,
+    }, id));
     const { birthDate, customValues, ...rest } = input;
     const resolvedValues = await resolveCustomValues(tx, 'patient', customValues, existing.customValues, 'patch');
     const updated = await tx.patient.update({
@@ -319,6 +329,43 @@ patientsRouter.post('/:id/restore', validateParams(patientParams), async (req, r
     return restored;
   });
   res.json(patient);
+});
+
+/**
+ * Borrado definitivo. Cuidadores, consentimientos, médicos, condiciones, actividad, tareas y avisos
+ * se van en cascada; los tratamientos, incidencias y traspasos (registros clínicos) lo bloquean.
+ */
+patientsRouter.delete('/:id/permanent', validateParams(patientParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'patients:archive');
+  const { id } = res.locals.validatedParams as z.infer<typeof patientParams>;
+  try {
+    await withTenant(tenant.organizationId, async (tx) => {
+      const existing = await findAccessiblePatient(tx, tenant, id);
+      if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Patient not found');
+      const [treatments, incidents, transfers] = await Promise.all([
+        tx.treatment.count({ where: { patientId: id } }),
+        tx.incident.count({ where: { patientId: id } }),
+        tx.patientTransfer.count({ where: { patientId: id } }),
+      ]);
+      const parts = [
+        treatments ? `${treatments} ${treatments === 1 ? 'tratamiento' : 'tratamientos'}` : null,
+        incidents ? `${incidents} ${incidents === 1 ? 'incidencia' : 'incidencias'}` : null,
+        transfers ? `${transfers} ${transfers === 1 ? 'traspaso' : 'traspasos'}` : null,
+      ].filter((part): part is string => part !== null);
+      if (parts.length) {
+        throw new ApiError(409, 'PATIENT_IN_USE', `No se puede borrar: tiene registros relacionados (${parts.join(', ')}). Archívalo o bórralos primero.`);
+      }
+      await tx.patient.delete({ where: { organizationId_id: { organizationId: tenant.organizationId, id } } });
+      await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'patient.purge', subjectId: id });
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2003' || error.code === 'P2014')) {
+      throw new ApiError(409, 'PATIENT_IN_USE', 'No se puede borrar: tiene registros relacionados. Archívalo o bórralos primero.');
+    }
+    throw error;
+  }
+  res.status(204).end();
 });
 
 patientsRouter.get('/:id/caregivers', validateParams(patientParams), async (req, res) => {

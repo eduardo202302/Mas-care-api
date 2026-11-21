@@ -16,6 +16,7 @@ const treatmentFields = {
   dose_per_intake: z.coerce.number().positive().max(99999.999),
   intakes_per_day: z.coerce.number().positive().max(999.999),
   quantity_per_cycle: z.coerce.number().positive().max(99999999.99),
+  delivered_quantity: z.number().positive().max(99999999.99).nullable().optional(),
   start_date: isoDate,
   end_date: isoDate.nullable().optional(),
   prescriber_name: optionalText(160),
@@ -26,9 +27,19 @@ const treatmentFields = {
   custom_values: z.record(z.string(), z.unknown()).optional(),
 };
 
-export const treatmentCreate = z.object(treatmentFields).strict();
+/** La fecha de fin no puede ser anterior a la de inicio (solo se compara si vienen ambas). */
+const endNotBeforeStart = (value: { start_date?: string | undefined; end_date?: string | null | undefined }) =>
+  !value.start_date || !value.end_date || value.end_date >= value.start_date;
+const endNotBeforeStartIssue = {
+  message: 'La fecha de fin no puede ser anterior a la fecha de inicio',
+  path: ['end_date'],
+};
+
+export const treatmentCreate = z.object(treatmentFields).strict()
+  .refine(endNotBeforeStart, endNotBeforeStartIssue);
 export const treatmentPatch = z.object(treatmentFields).partial().strict()
-  .refine((value) => Object.keys(value).length > 0, 'Proporciona al menos un campo para actualizar');
+  .refine((value) => Object.keys(value).length > 0, 'Proporciona al menos un campo para actualizar')
+  .refine(endNotBeforeStart, endNotBeforeStartIssue);
 export const treatmentParams = z.object({ id: z.string().min(1) });
 
 export const treatmentListQuery = z.object({
@@ -37,7 +48,8 @@ export const treatmentListQuery = z.object({
   responsible_user_id: z.string().optional(),
   derived_status: z.enum(derivedStatuses).optional(),
   prescription_group_id: z.string().optional(),
-  status: z.enum(treatmentStatuses).optional(),
+  /** `all` muestra todos los estados (equivale a no filtrar). */
+  status: z.enum([...treatmentStatuses, 'all']).optional(),
   /** Búsqueda por paciente, medicamento o nombre del tratamiento. */
   q: z.string().trim().min(1).max(120).optional(),
   ...optionalPaging.shape,

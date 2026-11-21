@@ -20,7 +20,8 @@ export const medicationParams = z.object({ id: z.string().min(1) });
 export const medicationAttachmentParams = z.object({ id: z.string().min(1), attachmentId: z.string().min(1) });
 export const medicationListQuery = z.object({
   q: z.string().trim().max(100).optional(),
-  archived: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  /** 'false' = activos (por defecto), 'true' = archivados, 'all' = todos. */
+  archived: z.enum(['true', 'false', 'all']).default('false'),
   limit: z.coerce.number().int().min(1).max(100).optional(),
   cursor: z.string().optional(),
   ...pagingFields,

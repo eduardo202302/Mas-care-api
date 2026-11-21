@@ -54,7 +54,7 @@ export async function reviewPrescriptions(options: { now?: Date; organizationId?
             await record(tx, { organizationId, actorId, action: 'incident.auto_create', subjectId: incident.id, metadata: { type: 'prescription_expired' } });
             out.incidents += 1;
           }
-          const openTask = await tx.task.findFirst({ where: { treatmentId: treatment.id, type: 'renew_prescription', status: 'open' }, select: { id: true } });
+          const openTask = await tx.task.findFirst({ where: { treatmentId: treatment.id, type: 'renew_prescription', status: { in: ['open', 'in_progress'] } }, select: { id: true } });
           if (!openTask) {
             await tx.task.create({
               data: {
