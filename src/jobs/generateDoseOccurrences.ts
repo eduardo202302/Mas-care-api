@@ -27,8 +27,9 @@ export async function generateDoseOccurrences(options: { now?: Date; organizatio
     try {
       const created = await withTenant(organizationId, async (tx) => {
         const treatments = await tx.treatment.findMany({
-          where: { status: 'active', doseSchedules: { some: { effectiveTo: null } } },
-          select: { id: true, branchId: true, doseSchedules: { orderBy: { effectiveFrom: 'asc' } } },
+          // Sin entrega (ni otra entrada de inventario) todavía no hay medicamento que tomar.
+          where: { status: 'active', doseSchedules: { some: { effectiveTo: null } }, inventoryEntries: { some: {} } },
+          select: { id: true, branchId: true, lastDeliveryOn: true, doseSchedules: { orderBy: { effectiveFrom: 'asc' } } },
           take: 2000,
         });
         total.treatmentsScanned += treatments.length;
@@ -36,7 +37,10 @@ export async function generateDoseOccurrences(options: { now?: Date; organizatio
         for (const treatment of treatments) {
           const settings = await effectiveSettings(tx, treatment.branchId);
           const timezone = settings?.timezone ?? 'America/Santo_Domingo';
-          const fromLocal = new Date(`${localDateString(now, timezone)}T00:00:00.000Z`);
+          const today = new Date(`${localDateString(now, timezone)}T00:00:00.000Z`);
+          // Las tomas empiezan el día siguiente a la entrega, no el mismo día.
+          const afterDelivery = treatment.lastDeliveryOn ? new Date(treatment.lastDeliveryOn.getTime() + 86_400_000) : today;
+          const fromLocal = afterDelivery > today ? afterDelivery : today;
           const toLocal = new Date(`${localDateString(new Date(now.getTime() + LOOKAHEAD_HOURS * 3_600_000), timezone)}T00:00:00.000Z`);
           const versions: DoseScheduleVersion[] = treatment.doseSchedules.map((version) => ({
             id: version.id,

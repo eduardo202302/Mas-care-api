@@ -35,7 +35,13 @@ const endNotBeforeStartIssue = {
   path: ['end_date'],
 };
 
-export const treatmentCreate = z.object(treatmentFields).strict()
+export const treatmentCreate = z.object({
+  ...treatmentFields,
+  /** Fecha de venta de su primera reposición (cuándo debería entregarse). Sin ella se usa la fecha de inicio. */
+  expected_on: isoDate.optional(),
+  /** Con `false` solo se crea el tratamiento, sin su primera reposición (se registra aparte desde "Crear Reposición"). */
+  create_cycle: z.boolean().optional(),
+}).strict()
   .refine(endNotBeforeStart, endNotBeforeStartIssue);
 export const treatmentPatch = z.object(treatmentFields).partial().strict()
   .refine((value) => Object.keys(value).length > 0, 'Proporciona al menos un campo para actualizar')

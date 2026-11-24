@@ -112,21 +112,26 @@ export function unitsPerDay(dosePerIntake: DecimalLike, intakesPerDay: DecimalLi
 }
 
 /**
- * days_covered = floor(quantity ÷ units_per_day).
+ * Days from the first dose to the last dose the quantity covers:
+ * floor((doses - 1) ÷ intakes_per_day), with doses = floor(quantity ÷ dose).
  *
- * The floor is deliberate: a partial day at the end of a package does not
- * count as a covered day, so 10 units at 3 units/day cover 3 days (not 3.33).
- * A tiny epsilon compensates for binary floating-point representations of
- * decimal inputs (for example 0.3 / 0.1 must still produce 3).
+ * Coverage ends ON the day of the last dose, not the day after it: 30 units
+ * taken once a day from the 1st are taken through the 30th (offset 29), and
+ * 30 units taken every 15 days (intakes_per_day = 1/15) end on day 435.
+ * Partial doses do not count, and a tiny epsilon compensates for binary
+ * floating-point representations of decimal inputs (0.3 / 0.1 must be 3).
  */
-export function daysCovered(quantity: DecimalLike, units: DecimalLike): number {
+export function lastDoseOffsetDays(quantity: DecimalLike, dosePerIntake: DecimalLike, intakesPerDay: DecimalLike): number {
   const amount = assertPositive(quantity, 'La cantidad');
-  const daily = assertPositive(units, 'Las unidades por día');
-  return Math.floor(amount / daily + 1e-9);
+  const dose = assertPositive(dosePerIntake, 'La dosis por toma');
+  const intakes = assertPositive(intakesPerDay, 'Las tomas por día');
+  const doses = Math.floor(amount / dose + 1e-9);
+  return doses < 1 ? 0 : Math.floor((doses - 1) / intakes + 1e-9);
 }
 
 /**
- * Calculates the stored coverage end date.
+ * Calculates the stored coverage end date: the day of the last dose the
+ * quantity covers.
  *
  * With deliveries, the last delivery date and its quantity are the basis.
  * Without deliveries, the treatment start date and its initial cycle quantity
@@ -151,8 +156,7 @@ export function calculateCoverageEndOn(input: {
   const quantity = hasDelivery && input.lastDeliveryQuantity != null
     ? input.lastDeliveryQuantity
     : input.quantityPerCycle;
-  const units = unitsPerDay(input.dosePerIntake, input.intakesPerDay);
-  return addDays(baseDate, daysCovered(quantity, units));
+  return addDays(baseDate, lastDoseOffsetDays(quantity, input.dosePerIntake, input.intakesPerDay));
 }
 
 /** Days left from today through coverage_end_on. Zero means coverage ends today. */

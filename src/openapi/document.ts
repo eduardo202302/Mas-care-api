@@ -227,14 +227,18 @@ const RolePatch = registry.register('RolePatch', rolePatch);
 const RoleListQuery = registry.register('RoleListQuery', roleListQuery);
 const BoardCard = registry.register('BoardCard', z.object({
   cycle_id: z.string(),
+  numeric_id: z.string(),
   treatment_id: z.string(),
   version: z.number().int(),
   status: z.enum(['to_notify', 'notified', 'confirmed', 'prepared', 'delivered', 'not_picked_up', 'cancelled']),
   priority: z.enum(['low', 'medium', 'high', 'urgent']).nullable(),
   type: z.enum(['regular', 'urgent', 'special']).nullable(),
+  created_at: z.string(),
+  pending_dose_schedule: z.record(z.string(), z.string()).nullable(),
   patient: z.object({ id: z.string(), nombre: z.string(), full_name: z.string() }),
   medication: z.object({ id: z.string(), nombre: z.string(), name: z.string(), presentacion: z.string(), presentation: z.string() }),
   expected_on: z.string(),
+  expected_quantity: z.string(),
   derived_status: z.enum(['vencido', 'vence_pronto', 'retiro_pendiente', 'proxima_reposicion', 'al_dia']).nullable(),
   days_remaining: z.number().nullable(),
   prescription_flag: z.boolean(),
@@ -927,7 +931,7 @@ registry.registerPath({
 registry.registerPath({
   method: 'get', path: '/api/v1/cycles', summary: 'Cycle table view with the same filters and order as the board', security: [{ cookieAuth: [] }],
   request: { query: CycleListQuery },
-  responses: { 200: { description: 'Cycle rows, page-paginated and branch-first ordered', content: { 'application/json': { schema: z.object({ status: z.string().nullable(), data: z.array(BoardCard), total: z.number(), page: z.number(), rows: z.number() }) } } }, 403: err('treatments:read required') },
+  responses: { 200: { description: 'Cycle rows, page-paginated and branch-first ordered', content: { 'application/json': { schema: z.object({ status: z.string().nullable(), stage_counts: z.record(z.string(), z.number()), data: z.array(BoardCard), total: z.number(), page: z.number(), rows: z.number() }) } } }, 403: err('treatments:read required') },
 });
 registry.registerPath({
   method: 'post', path: '/api/v1/cycles/{id}/move', summary: 'Move a cycle between operational board columns', security: [{ cookieAuth: [] }],

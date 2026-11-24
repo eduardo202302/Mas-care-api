@@ -4,11 +4,11 @@ import {
   addDays,
   calculateCoverageEndOn,
   daysBetween,
-  daysCovered,
   daysRemaining,
   deriveCoverage,
   deriveStatus,
   isPrescriptionExpired,
+  lastDoseOffsetDays,
   prescriptionFlag,
   toDateOnly,
   unitsPerDay,
@@ -36,26 +36,33 @@ const treatment = (overrides: Partial<CoverageTreatment> = {}): CoverageTreatmen
 describe('coverage units and rounding', () => {
   it('supports half-tablet doses', () => {
     expect(unitsPerDay(0.5, 2)).toBe(1);
-    expect(daysCovered(10, unitsPerDay(0.5, 2))).toBe(10);
+    // 20 half-tablet doses, 2 a day: the last one falls on day 9.
+    expect(lastDoseOffsetDays(10, 0.5, 2)).toBe(9);
   });
 
   it('supports weekly schedules with fractional intakes per day', () => {
-    const units = unitsPerDay(1, 1 / 7);
-    expect(units).toBeCloseTo(1 / 7, 12);
-    expect(daysCovered(4, units)).toBe(28);
+    expect(unitsPerDay(1, 1 / 7)).toBeCloseTo(1 / 7, 12);
+    expect(lastDoseOffsetDays(4, 1, 1 / 7)).toBe(21);
   });
 
-  it('floors partial days and ignores binary floating-point noise', () => {
-    expect(daysCovered(10, 3)).toBe(3);
-    expect(daysCovered(0.3, 0.1)).toBe(3);
-    expect(daysCovered(29, 1 / 7)).toBe(203);
+  it('ends on the day of the last dose, not the day after it', () => {
+    expect(lastDoseOffsetDays(30, 1, 1)).toBe(29);
+    expect(lastDoseOffsetDays(30, 1, 1 / 15)).toBe(435);
+    expect(lastDoseOffsetDays(30, 1, 3)).toBe(9);
+  });
+
+  it('floors partial doses and ignores binary floating-point noise', () => {
+    expect(lastDoseOffsetDays(10, 1, 3)).toBe(3);
+    expect(lastDoseOffsetDays(0.3, 0.1, 1)).toBe(2);
+    expect(lastDoseOffsetDays(29, 1, 1 / 7)).toBe(196);
+    expect(lastDoseOffsetDays(0.5, 1, 1)).toBe(0);
   });
 
   it('rejects non-positive dose, intakes or quantity', () => {
     expect(() => unitsPerDay(0, 2)).toThrow(CoverageInputError);
     expect(() => unitsPerDay(1, -2)).toThrow(CoverageInputError);
-    expect(() => daysCovered(0, 1)).toThrow(CoverageInputError);
-    expect(() => daysCovered(10, 0)).toThrow(CoverageInputError);
+    expect(() => lastDoseOffsetDays(0, 1, 1)).toThrow(CoverageInputError);
+    expect(() => lastDoseOffsetDays(10, 1, 0)).toThrow(CoverageInputError);
     expect(() => calculateCoverageEndOn({ startDate: today, quantityPerCycle: -1, dosePerIntake: 1, intakesPerDay: 1 })).toThrow(CoverageInputError);
   });
 });
@@ -68,7 +75,17 @@ describe('coverage_end_on calculation', () => {
       dosePerIntake: 0.5,
       intakesPerDay: 2,
     });
-    expect(end.toISOString().slice(0, 10)).toBe('2026-01-11');
+    expect(end.toISOString().slice(0, 10)).toBe('2026-01-10');
+  });
+
+  it('ends a 30-unit, every-15-days treatment on the day of its last dose', () => {
+    const end = calculateCoverageEndOn({
+      startDate: day('2026-11-24'),
+      quantityPerCycle: 30,
+      dosePerIntake: 1,
+      intakesPerDay: 1 / 15,
+    });
+    expect(end.toISOString().slice(0, 10)).toBe('2028-02-02');
   });
 
   it('restarts from the last delivery and its delivered quantity', () => {
@@ -80,8 +97,8 @@ describe('coverage_end_on calculation', () => {
       lastDeliveryOn: day('2026-01-05'),
       lastDeliveryQuantity: 14,
     });
-    expect(end.toISOString().slice(0, 10)).toBe('2026-01-19');
-    expect(daysBetween(day('2026-01-05'), end)).toBe(14);
+    expect(end.toISOString().slice(0, 10)).toBe('2026-01-18');
+    expect(daysBetween(day('2026-01-05'), end)).toBe(13);
   });
 
   it('respects a manual coverage adjustment', () => {

@@ -12,7 +12,7 @@ import {
   type CoverageCycle,
 } from '../../domain/coverage.js';
 import { equivalentIntakesPerDay, materializeOccurrences } from '../../domain/doseSchedule.js';
-import { localDateString } from '../../domain/localDate.js';
+import { consumptionStartDate, localDateString } from '../../domain/localDate.js';
 import { puede } from '../../domain/permissions.js';
 import { ApiError } from '../../infra/errors.js';
 import { canAccessBranch, findAccessiblePatient } from '../../infra/patient-access.js';
@@ -28,6 +28,7 @@ import {
 import { DEFAULT_ROWS } from '../../infra/pagination.js';
 import { withTenant } from '../../infra/prisma.js';
 import { findOrCreateSetting } from '../../infra/settings.js';
+import { initialStageId } from '../pipelines/initialStage.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../infra/validate.js';
 import { record } from '../audit/record.js';
@@ -54,6 +55,7 @@ import {
   doseSkipInput,
   doseTakeInput,
 } from '../../schemas/dose.js';
+import { assertNotCancelled } from '../pipelines/cancelledStage.js';
 import { externalPurchaseInput } from '../../schemas/external-purchase.js';
 import { inventoryAdjustInput, inventoryEntriesQuery, inventoryThresholdInput } from '../../schemas/inventory.js';
 import {
@@ -155,6 +157,7 @@ function present(
   const ratePerDay = inventory?.ratePerDay ?? null;
   return {
     ...treatment,
+    expected_quantity: cycle?.expectedQuantity.toString() ?? null,
     derived_status: coverage.status,
     days_remaining: coverage.daysRemaining,
     prescription_flag: coverage.prescriptionFlag,
@@ -280,7 +283,7 @@ export async function treatmentChanges(
   push('name', 'Nombre', changeText(before.name), changeText(after.name));
   push(
     'prescriber',
-    'Prescriptor',
+    'Doctor',
     changeText(before.prescriberName),
     changeText(after.prescriberName),
   );
@@ -505,11 +508,9 @@ treatmentsRouter.get('/', validateQuery(treatmentListQuery), async (req, res) =>
       let balanceReal: number | null = balance;
       const versions = schedulesByTreatment.get(row.id);
       if (balance !== null && versions?.length) {
-        // Igual que el panel: se cuenta desde la última entrega para poder
-        // descontar las tomas que ya pasaron sin registrarse.
-        const historyFrom = new Date(
-          `${localDateString(row.lastDeliveryOn ?? row.startDate, settings.timezone)}T00:00:00.000Z`,
-        );
+        // Igual que el panel: se cuenta desde el día siguiente a la última entrega
+        // para poder descontar las tomas que ya pasaron sin registrarse.
+        const historyFrom = consumptionStartDate(row, settings.timezone);
         const occurrences = materializeOccurrences(
           versions.map((version) => ({
             id: version.id,
@@ -597,12 +598,6 @@ export async function createTreatment(tx: Tx, tenant: NonNullable<Express.Reques
     const endDate = input.end_date ? dateOnly(input.end_date) : null;
     assertDateRange(startDate, endDate);
     const settings = await settingFor(tx, tenant.organizationId);
-    const coverageEndOn = calculateCoverageEndOn({
-      startDate,
-      quantityPerCycle: input.quantity_per_cycle * (input.delivered_quantity ?? 1),
-      dosePerIntake: input.dose_per_intake,
-      intakesPerDay: input.intakes_per_day,
-    });
     const customValues = await resolveCustomValues(tx, 'treatment', input.custom_values, {}, 'create');
     const prescriber = await resolvePrescriber(tx, tenant.organizationId, input.prescriber_id);
     const treatment = await tx.treatment.create({
@@ -618,7 +613,8 @@ export async function createTreatment(tx: Tx, tenant: NonNullable<Express.Reques
         dosePerIntake: input.dose_per_intake,
         intakesPerDay: input.intakes_per_day,
         quantityPerCycle: input.quantity_per_cycle,
-        deliveredQuantity: input.delivered_quantity ?? 1,
+        // La cantidad entregada se registra con la primera entrega, no al crear.
+        deliveredQuantity: null,
         startDate,
         endDate,
         prescriberDoctorId: prescriber.id,
@@ -626,20 +622,24 @@ export async function createTreatment(tx: Tx, tenant: NonNullable<Express.Reques
         prescriptionExpiresOn: input.prescription_expires_on ? dateOnly(input.prescription_expires_on) : null,
         status: 'active',
         statusChangedAt: new Date(),
-        coverageEndOn,
+        // La cobertura empieza a contar con la primera entrega, no al crear el tratamiento.
+        coverageEndOn: null,
         coverageManuallyAdjusted: false,
         notes: input.notes ?? null,
       } as Prisma.TreatmentUncheckedCreateInput,
     });
-    const cycle = await tx.refillCycle.create({
+    const expectedOn = input.expected_on ? dateOnly(input.expected_on) : startDate;
+    const cycle = input.create_cycle === false ? null : await tx.refillCycle.create({
       data: {
         organizationId: tenant.organizationId,
         treatmentId: treatment.id,
         branchId: input.branch_id,
         status: 'to_notify',
-        expectedOn: coverageEndOn,
-        expectedQuantity: input.quantity_per_cycle,
-        suggestedNoticeOn: subtractDays(coverageEndOn, settings.noticeLeadDays),
+        stageId: await initialStageId(tx),
+        expectedOn,
+        // Cantidad que se planea entregar: vive en la reposición hasta que se entregue.
+        expectedQuantity: input.delivered_quantity ?? input.quantity_per_cycle,
+        suggestedNoticeOn: subtractDays(expectedOn, settings.noticeLeadDays),
       } as Prisma.RefillCycleUncheckedCreateInput,
     });
     await tx.activity.create({
@@ -647,15 +647,15 @@ export async function createTreatment(tx: Tx, tenant: NonNullable<Express.Reques
         organizationId: tenant.organizationId,
         patientId: treatment.patientId,
         treatmentId: treatment.id,
-        cycleId: cycle.id,
+        ...(cycle ? { cycleId: cycle.id } : {}),
         type: 'treatment_created',
         body: '',
-        metadata: { coverage_end_on: coverageEndOn.toISOString().slice(0, 10) },
+        metadata: cycle ? { expected_on: expectedOn.toISOString().slice(0, 10) } : {},
         authorId: tenant.userId,
       },
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.create', subjectId: treatment.id });
-    await fireEvent(tx, tenant.organizationId, 'treatment_created', { patientId: treatment.patientId, treatmentId: treatment.id, cycleId: cycle.id });
+    await fireEvent(tx, tenant.organizationId, 'treatment_created', { patientId: treatment.patientId, treatmentId: treatment.id, ...(cycle ? { cycleId: cycle.id } : {}) });
     return { treatment, cycle, settings };
 }
 
@@ -665,7 +665,7 @@ treatmentsRouter.post('/', validateBody(treatmentCreate), async (req, res) => {
   const input = req.body as z.infer<typeof treatmentCreate>;
   const result = await withTenant(tenant.organizationId, async (tx) => {
     const { treatment, cycle, settings } = await createTreatment(tx, tenant, input);
-    return present(treatment, { ...cycle, _count: { deliveries: 0 } }, settings);
+    return present(treatment, cycle ? { ...cycle, _count: { deliveries: 0 } } : null, settings);
   });
   res.status(201).json(result);
 });
@@ -738,18 +738,26 @@ treatmentsRouter.patch('/:id', validateParams(treatmentParams), validateBody(tre
       || input.quantity_per_cycle !== undefined
       || input.delivered_quantity !== undefined
       || input.start_date !== undefined;
-    if (scheduleChanged && !existing.coverageManuallyAdjusted) {
+    if (scheduleChanged && !existing.coverageManuallyAdjusted && existing.coverageEndOn !== null) {
       const lastDelivery = await tx.delivery.findFirst({
         where: { treatmentId: id },
         orderBy: [{ deliveredOn: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
       });
+      // El horario de dosis activo manda sobre los campos legados del tratamiento
+      // (el formulario siempre reenvía intakes_per_day=1 aunque el horario real sea otro).
+      const doseRate = await effectiveDoseRate(tx, id, {
+        dosePerIntake: String(input.dose_per_intake ?? existing.dosePerIntake),
+        intakesPerDay: String(input.intakes_per_day ?? existing.intakesPerDay),
+      });
       const coverageEndOn = calculateCoverageEndOn({
         startDate,
-        quantityPerCycle:
-          Number(input.quantity_per_cycle ?? existing.quantityPerCycle.toString())
-          * Number((input.delivered_quantity === undefined ? existing.deliveredQuantity : input.delivered_quantity) ?? 1),
-        dosePerIntake: input.dose_per_intake ?? existing.dosePerIntake.toString(),
-        intakesPerDay: input.intakes_per_day ?? existing.intakesPerDay.toString(),
+        quantityPerCycle: Number(
+          (input.delivered_quantity === undefined ? existing.deliveredQuantity : input.delivered_quantity)
+          ?? input.quantity_per_cycle
+          ?? existing.quantityPerCycle.toString(),
+        ),
+        dosePerIntake: doseRate.dosePerIntake,
+        intakesPerDay: doseRate.intakesPerDay,
         lastDeliveryOn: lastDelivery?.deliveredOn ?? null,
         lastDeliveryQuantity: lastDelivery?.quantity.toString() ?? null,
       });
@@ -1033,7 +1041,10 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
     if (!open) throw new ApiError(409, 'NO_OPEN_CYCLE', 'Treatment has no open refill cycle');
+    await assertNotCancelled(tx, open);
     const deliveredOn = dateOnly(input.delivered_on);
+    // Un cambio de dosis pedido desde la reposición se aplica recién ahora, al entregarla.
+    await applyPendingDoseSchedule(tx, tenant, treatment, open, deliveredOn);
     const doseRate = await effectiveDoseRate(tx, id, treatment);
     const coverageEndOn = calculateCoverageEndOn({
       startDate: treatment.startDate,
@@ -1081,6 +1092,7 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
       where: { organizationId_id: { organizationId: tenant.organizationId, id } },
       data: {
         lastDeliveryOn: deliveredOn,
+        deliveredQuantity: input.quantity,
         coverageEndOn,
         coverageManuallyAdjusted: false,
         coverageAdjustReason: null,
@@ -1097,6 +1109,7 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
         treatmentId: id,
         branchId: treatment.branchId,
         status: 'to_notify',
+        stageId: await initialStageId(tx),
         expectedOn: coverageEndOn,
         expectedQuantity: treatment.quantityPerCycle,
         suggestedNoticeOn: subtractDays(coverageEndOn, settings.noticeLeadDays),
@@ -1190,7 +1203,12 @@ treatmentsRouter.post('/:id/notice-logged', validateParams(treatmentParams), val
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'treatments:write');
   const { id } = res.locals.validatedParams as z.infer<typeof treatmentParams>;
-  const { channel } = req.body as z.infer<typeof noticeLoggedInput>;
+  const { channel, contact_name: contactName, note, advance } = req.body as z.infer<typeof noticeLoggedInput>;
+  const channelLabel = { whatsapp: 'WhatsApp', email: 'Gmail', telegram: 'Telegram', call: 'Llamada' }[channel];
+  // Historial: qué medio se usó, quién respondió y lo que se habló.
+  const headline = `${channel === 'call' ? 'Llamada de aviso' : `Aviso por ${channelLabel}`}${contactName ? ` · Respondió: ${contactName}` : ''}`;
+  const activityBody = [headline, note].filter(Boolean).join('\n');
+  const activityType = channel === 'call' ? 'call' : channel === 'email' ? 'email' : 'notice';
   const activity = await withTenant(tenant.organizationId, async (tx) => {
     const treatment = await findTreatment(tx, tenant, id);
     if (!treatment) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found');
@@ -1198,10 +1216,11 @@ treatmentsRouter.post('/:id/notice-logged', validateParams(treatmentParams), val
       where: { treatmentId: id, closedAt: null },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
-    const movedCycle = openCycle?.status === 'to_notify'
+    const movedCycle = openCycle?.status === 'to_notify' && advance !== false
       ? await tx.refillCycle.update({
         where: { organizationId_id: { organizationId: tenant.organizationId, id: openCycle.id } },
-        data: { status: 'notified', noticeAttempts: { increment: 1 }, version: { increment: 1 } },
+        // Pasa de columna: deja su etapa anterior (p. ej. "Creado"), igual que al moverla en el tablero.
+        data: { status: 'notified', stageId: null, noticeAttempts: { increment: 1 }, version: { increment: 1 } },
       })
       : openCycle
         ? await tx.refillCycle.update({
@@ -1215,9 +1234,9 @@ treatmentsRouter.post('/:id/notice-logged', validateParams(treatmentParams), val
         patientId: treatment.patientId,
         treatmentId: id,
         ...(movedCycle ? { cycleId: movedCycle.id } : {}),
-        type: channel === 'call' ? 'call' : 'notice',
-        body: channel === 'call' ? 'Llamada de aviso abierta' : 'Aviso por WhatsApp abierto',
-        metadata: { channel, logged: true, ...(movedCycle ? { cycle_status: movedCycle.status, notice_attempts: movedCycle.noticeAttempts } : {}) },
+        type: activityType,
+        body: activityBody,
+        metadata: { channel, logged: true, contact_name: contactName ?? null, note: note ?? null, ...(movedCycle ? { cycle_status: movedCycle.status, notice_attempts: movedCycle.noticeAttempts } : {}) },
         authorId: tenant.userId,
       },
     });
@@ -1331,29 +1350,27 @@ treatmentsRouter.get('/:id/dose-schedules', validateParams(treatmentParams), asy
 });
 
 /**
- * Creates a new DoseSchedule version. The first schedule of a treatment
- * needs no authorization. Changing an already-active schedule (a real dose
- * or time-of-day change, not the initial setup) requires authorized_by +
- * authorization_note, and closes the previous version the day before the
- * new one starts - it is never edited in place, so past DoseLog rows keep
- * pointing at the version that was active when they were generated.
+ * Abre una nueva versión de la programación de dosis de un tratamiento: cierra
+ * la activa el día anterior (nunca se edita en sitio, para que las tomas ya
+ * registradas sigan apuntando a la versión que regía), recalcula la cobertura y
+ * deja constancia en el historial. La usan el endpoint de programación de dosis
+ * y la entrega de una reposición con un cambio de dosis pendiente.
  */
-treatmentsRouter.post('/:id/dose-schedules', validateParams(treatmentParams), authorizationDocumentUpload, async (req, res) => {
-  const tenant = req.tenant!;
-  requirePermission(tenant.permissions, 'treatments:write');
-  const { id } = res.locals.validatedParams as z.infer<typeof treatmentParams>;
-  const input = doseScheduleCreateInput.parse(req.body);
-  const file = req.file;
-  const result = await withTenant(tenant.organizationId, async (tx) => {
-    const treatment = await findTreatment(tx, tenant, id);
-    if (!treatment) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found');
+export async function applyDoseScheduleVersion(
+  tx: Tx,
+  tenant: NonNullable<Express.Request['tenant']>,
+  treatment: Prisma.TreatmentGetPayload<object>,
+  input: z.infer<typeof doseScheduleCreateInput>,
+  options: { documentPath?: string | null; cycleId?: string; appliedOnDelivery?: boolean } = {},
+) {
+  const id = treatment.id;
     const current = await activeDoseSchedule(tx, id);
     const isChange = Boolean(current);
     const effectiveFrom = dateOnly(input.effective_from);
     if (current && effectiveFrom.getTime() <= toDateOnly(current.effectiveFrom).getTime()) {
       throw new ApiError(400, 'INVALID_DATE', 'effective_from debe ser posterior al inicio de la versión activa');
     }
-    const documentPath = file ? authorizationDocumentRelativePath(tenant.organizationId, file.filename) : null;
+    const documentPath = options.documentPath ?? null;
     if (current) {
       await tx.doseSchedule.update({
         where: { organizationId_id: { organizationId: tenant.organizationId, id: current.id } },
@@ -1384,14 +1401,14 @@ treatmentsRouter.post('/:id/dose-schedules', validateParams(treatmentParams), au
     // consumo cambia, el fin de cobertura (y el próximo aviso de reposición)
     // se recalculan de inmediato, igual que cuando llega una entrega.
     let coverageEndOn: Date | null = null;
-    if (!treatment.coverageManuallyAdjusted) {
+    if (!treatment.coverageManuallyAdjusted && treatment.coverageEndOn !== null) {
       const lastDelivery = await tx.delivery.findFirst({
         where: { treatmentId: id },
         orderBy: [{ deliveredOn: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
       });
       coverageEndOn = calculateCoverageEndOn({
         startDate: treatment.startDate,
-        quantityPerCycle: treatment.quantityPerCycle.toString(),
+        quantityPerCycle: Number(treatment.deliveredQuantity ?? treatment.quantityPerCycle),
         dosePerIntake: input.dose_per_intake.toString(),
         intakesPerDay: equivalentIntakesPerDay({
           frequencyType: input.frequency_type,
@@ -1453,13 +1470,63 @@ treatmentsRouter.post('/:id/dose-schedules', validateParams(treatmentParams), au
     await tx.activity.create({
       data: {
         organizationId: tenant.organizationId, patientId: treatment.patientId, treatmentId: id, type: 'treatment_updated',
-        body: scheduleBody,
-        metadata: { dose_schedule_id: created.id, dose_per_intake: input.dose_per_intake, frequency_type: input.frequency_type, times: input.times, interval_hours: input.interval_hours ?? null, weekdays: input.weekdays, monthdays: input.monthdays, authorized_by: input.authorized_by ?? null, coverage_end_on: coverageEndOn ? coverageEndOn.toISOString().slice(0, 10) : null, ...(scheduleChanges.length ? { changes: scheduleChanges } : {}) },
+        ...(options.cycleId ? { cycleId: options.cycleId } : {}),
+        body: options.appliedOnDelivery ? `${scheduleBody} · aplicada al marcar la reposición como entregada` : scheduleBody,
+        metadata: { ...(options.appliedOnDelivery ? { applied_on_delivery: true } : {}), dose_schedule_id: created.id, dose_per_intake: input.dose_per_intake, frequency_type: input.frequency_type, times: input.times, interval_hours: input.interval_hours ?? null, weekdays: input.weekdays, monthdays: input.monthdays, authorized_by: input.authorized_by ?? null, coverage_end_on: coverageEndOn ? coverageEndOn.toISOString().slice(0, 10) : null, ...(scheduleChanges.length ? { changes: scheduleChanges } : {}) },
         authorId: tenant.userId,
       },
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.dose_schedule.create', subjectId: created.id });
     return created;
+}
+
+/**
+ * Aplica al tratamiento el cambio de dosis que quedó pendiente en una
+ * reposición, al entregarla: abre la nueva versión de la programación (vigente
+ * desde la entrega, o desde el día siguiente al inicio de la activa si esa
+ * fecha ya pasó), deja constancia en el historial y limpia el pendiente.
+ * Devuelve la versión creada, o `null` si no había nada pendiente.
+ */
+export async function applyPendingDoseSchedule(
+  tx: Tx,
+  tenant: NonNullable<Express.Request['tenant']>,
+  treatment: Prisma.TreatmentGetPayload<object>,
+  cycle: { id: string; pendingDoseSchedule: Prisma.JsonValue },
+  deliveredOn: Date,
+) {
+  const pending = cycle.pendingDoseSchedule;
+  if (!pending || typeof pending !== 'object' || Array.isArray(pending)) return null;
+  const current = await activeDoseSchedule(tx, treatment.id);
+  const earliest = current ? addDays(toDateOnly(current.effectiveFrom), 1) : deliveredOn;
+  const effectiveFrom = deliveredOn.getTime() >= earliest.getTime() ? deliveredOn : earliest;
+  const input = doseScheduleCreateInput.parse({ ...pending, effective_from: effectiveFrom.toISOString().slice(0, 10) });
+  const created = await applyDoseScheduleVersion(tx, tenant, treatment, input, { cycleId: cycle.id, appliedOnDelivery: true });
+  await tx.refillCycle.update({
+    where: { organizationId_id: { organizationId: tenant.organizationId, id: cycle.id } },
+    data: { pendingDoseSchedule: Prisma.DbNull },
+  });
+  return created;
+}
+
+/**
+ * Creates a new DoseSchedule version. The first schedule of a treatment
+ * needs no authorization. Changing an already-active schedule (a real dose
+ * or time-of-day change, not the initial setup) requires authorized_by +
+ * authorization_note, and closes the previous version the day before the
+ * new one starts - it is never edited in place, so past DoseLog rows keep
+ * pointing at the version that was active when they were generated.
+ */
+treatmentsRouter.post('/:id/dose-schedules', validateParams(treatmentParams), authorizationDocumentUpload, async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'treatments:write');
+  const { id } = res.locals.validatedParams as z.infer<typeof treatmentParams>;
+  const input = doseScheduleCreateInput.parse(req.body);
+  const file = req.file;
+  const result = await withTenant(tenant.organizationId, async (tx) => {
+    const treatment = await findTreatment(tx, tenant, id);
+    if (!treatment) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found');
+    const documentPath = file ? authorizationDocumentRelativePath(tenant.organizationId, file.filename) : null;
+    return applyDoseScheduleVersion(tx, tenant, treatment, input, { documentPath });
   });
   res.status(201).json(result);
 });
@@ -1706,10 +1773,10 @@ treatmentsRouter.get('/:id/inventory', validateParams(treatmentParams), async (r
         where: { treatmentId: id },
         orderBy: [{ effectiveFrom: 'asc' }],
       });
-      // Desde la última entrega (o el inicio) para poder contar lo ya pasado.
-      const historyFrom = new Date(
-        `${localDateString(treatment.lastDeliveryOn ?? treatment.startDate, settings.timezone)}T00:00:00.000Z`,
-      );
+      // Desde el día siguiente a la última entrega (o el inicio) para poder contar lo ya pasado.
+      const historyFrom = consumptionStartDate(treatment, settings.timezone);
+      // Sin entrega ni movimientos de inventario todavía no hay stock que descontar.
+      const consumes = treatment.lastDeliveryOn !== null || entries.length > 0;
       const occurrences = materializeOccurrences(
         versions.map((version) => ({
           id: version.id,
@@ -1745,7 +1812,7 @@ treatmentsRouter.get('/:id/inventory', validateParams(treatmentParams), async (r
       for (const occurrence of occurrences) {
         if (taken.has(occurrence.scheduledFor.toISOString())) continue;
         if (occurrence.scheduledFor.getTime() < now.getTime()) {
-          consumedUnlogged += occurrence.nominalQuantity;
+          if (consumes) consumedUnlogged += occurrence.nominalQuantity;
           continue;
         }
         const key = localDateString(occurrence.scheduledFor, settings.timezone);

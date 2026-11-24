@@ -4,6 +4,7 @@ import { automationRuleCatalog, reminderTaskFor, type AutomationRuleKey } from '
 import { findOrCreateSetting } from '../../infra/settings.js';
 import { logger } from '../../infra/logger.js';
 import { prisma, withTenant } from '../../infra/prisma.js';
+import { initialStageId } from '../pipelines/initialStage.js';
 
 type Tx = Prisma.TransactionClient;
 
@@ -64,7 +65,7 @@ export async function runRule(
     if (!open && treatment.coverageEndOn) {
       const next = await tx.refillCycle.create({
         data: {
-          organizationId, treatmentId: treatment.id, branchId: treatment.branchId, status: 'to_notify',
+          organizationId, treatmentId: treatment.id, branchId: treatment.branchId, status: 'to_notify', stageId: await initialStageId(tx),
           expectedOn: treatment.coverageEndOn, expectedQuantity: treatment.quantityPerCycle,
           suggestedNoticeOn: addDays(treatment.coverageEndOn, -settings.noticeLeadDays),
         } as Prisma.RefillCycleUncheckedCreateInput,

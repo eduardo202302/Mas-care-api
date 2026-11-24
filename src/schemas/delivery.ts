@@ -10,7 +10,8 @@ export const deliveryInput = z.object({
   picked_up_by: pickedUpBy,
   picked_up_by_name: z.string().trim().min(1).max(160).nullable().optional(),
   notes: z.string().trim().max(5000).nullable().optional(),
-  open_next_cycle: z.boolean().default(true),
+  /** Por defecto no se abre la siguiente reposición: se crea a mano desde "Crear Reposición". */
+  open_next_cycle: z.boolean().default(false),
 }).strict();
 
 export const deliveryHeaders = z.object({
@@ -23,6 +24,15 @@ export const noticePreviewQuery = z.object({
   channel: messageChannel.optional(),
 });
 
+/** Medios por los que se puede avisar al paciente y dejar constancia (Gmail es el correo). */
+export const noticeLogChannels = ['whatsapp', 'email', 'telegram', 'call'] as const;
+
 export const noticeLoggedInput = z.object({
-  channel: messageChannel,
+  channel: z.enum(noticeLogChannels),
+  /** Quién respondió del lado del paciente (él mismo, un familiar, un cuidador…). */
+  contact_name: z.string().trim().min(1).max(160),
+  /** Lo que se habló. */
+  note: z.string().trim().min(1).max(2000),
+  /** `false`: solo deja constancia; la reposición no pasa de "Por avisar" a "Avisado" (el usuario ya la movió). */
+  advance: z.boolean().optional(),
 }).strict();

@@ -14,6 +14,10 @@ export const boardFilterFields = {
   q: z.string().trim().min(1).max(160).optional(),
   expected_from: isoDate.optional(),
   expected_to: isoDate.optional(),
+  /** Fecha de creación de la reposición (día local del usuario; `tz_offset` = minutos de `Date.getTimezoneOffset()`). */
+  created_from: isoDate.optional(),
+  created_to: isoDate.optional(),
+  tz_offset: z.coerce.number().int().min(-840).max(840).optional(),
   closed_from: isoDate.optional(),
   closed_to: isoDate.optional(),
 };
@@ -26,11 +30,14 @@ export const boardColumnsQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(30),
 }).strict();
 
-export const boardColumnParams = z.object({ status: z.enum(boardColumns) });
+/** Carriles del tablero: las columnas de estado y "created" (la etapa inicial "Creado"). */
+export const boardColumnParams = z.object({ status: z.enum([...boardColumns, 'created']) });
 
 
 export const cycleMoveInput = z.object({
   to_status: z.enum(refillCycleStatuses),
+  /** Etapa de destino dentro de la columna; sin él, mover de columna deja la etapa por defecto y reordenar conserva la actual. */
+  stage_id: z.string().min(1).nullable().optional(),
   after_id: z.string().min(1).nullable().optional(),
   before_id: z.string().min(1).nullable().optional(),
   expected_version: z.coerce.number().int().min(0),
@@ -43,8 +50,26 @@ export const cycleExpectedOnInput = z.object({
   expected_version: z.coerce.number().int().min(0),
 }).strict();
 
+/** Guarda (o descarta con `null`) el cambio de dosis pendiente de una reposición abierta. */
+export const cyclePendingDoseInput = z.object({
+  pending_dose_schedule: z.record(z.string(), z.string()).nullable(),
+}).strict();
+
 export const cyclePriorities = ['low', 'medium', 'high', 'urgent'] as const;
 export const cycleTypes = ['regular', 'urgent', 'special'] as const;
+
+/** Edición de una reposición abierta: solo se envían los campos que cambian. */
+export const cycleEditInput = z.object({
+  expected_on: isoDate.optional(),
+  expected_quantity: z.coerce.number().positive().max(99999999.99).optional(),
+  priority: z.enum(cyclePriorities).nullable().optional(),
+  type: z.enum(cycleTypes).nullable().optional(),
+  reason: z.string().trim().min(1).max(1000).optional(),
+  expected_version: z.coerce.number().int().min(0),
+}).strict().refine(
+  (value) => value.expected_on !== undefined || value.expected_quantity !== undefined || value.priority !== undefined || value.type !== undefined,
+  'Proporciona al menos un campo para actualizar',
+);
 
 export const cycleCreateInput = z.object({
   treatment_id: z.string().min(1).optional(),
@@ -55,7 +80,12 @@ export const cycleCreateInput = z.object({
   responsible_user_id: z.string().min(1).nullable().optional(),
   quantity_per_cycle: z.coerce.number().positive().max(99999999.99).optional(),
   coverage_end_on: isoDate.optional(),
-  status: z.enum(['to_notify', 'notified', 'confirmed', 'prepared']).default('to_notify'),
+  /** Fecha de venta: cuándo debería entregarse. Sin ella se usa el fin de cobertura del tratamiento. */
+  expected_on: isoDate.optional(),
+  /** Cantidad a entregar, en unidades del medicamento. Sin ella se usa la entregada en el tratamiento. */
+  expected_quantity: z.coerce.number().positive().max(99999999.99).optional(),
+  /** Cambio de la programación de dosis (mismos campos de texto que `POST /treatments/:id/dose-schedules`, sin `effective_from`); se aplica al entregar. */
+  pending_dose_schedule: z.record(z.string(), z.string()).optional(),
   priority: z.enum(cyclePriorities).optional(),
   type: z.enum(cycleTypes).optional(),
 }).strict().refine(
@@ -90,8 +120,6 @@ const sortParam = z.string().max(200).transform((value) => value.split(',').filt
 
 /** Table-only filters: dates, association sets combinable with and/or, and multi-sort. */
 export const cycleTableFields = {
-  created_from: isoDate.optional(),
-  created_to: isoDate.optional(),
   activity_from: isoDate.optional(),
   activity_to: isoDate.optional(),
   coverage_from: isoDate.optional(),
@@ -102,7 +130,8 @@ export const cycleTableFields = {
   responsible_ids: csvIds.optional(),
   treatment_ids: csvIds.optional(),
   match: z.enum(['and', 'or']).default('and'),
-  stage_id: z.string().min(1).max(60).optional(),
+  /** Una o varias etapas del tablero separadas por coma; un ciclo coincide si está en cualquiera. */
+  stage_id: csvIds.optional(),
   cp_key: z.string().max(60).optional(),
   cp_value: z.string().max(200).optional(),
   sort: sortParam.optional(),
@@ -121,6 +150,10 @@ export const cycleBatchInput = z.discriminatedUnion('action', [
 export const cycleListQuery = z.object({
   ...boardFilterFields,
   ...cycleTableFields,
-  status: z.enum(refillCycleStatuses).optional(),
+  /** Uno o varios estados separados por coma (`prepared,notified`). */
+  status: z.string().max(200)
+    .transform((value) => value.split(',').map((item) => item.trim()).filter(Boolean))
+    .pipe(z.array(z.enum(refillCycleStatuses)).min(1).max(refillCycleStatuses.length))
+    .optional(),
   ...pagingFields,
 }).strict();

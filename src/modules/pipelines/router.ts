@@ -8,6 +8,7 @@ import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody } from '../../infra/validate.js';
 import { pipelineUpdate } from '../../schemas/pipeline.js';
 import { record } from '../audit/record.js';
+import { defaultStageOf } from './initialStage.js';
 
 export const pipelinesRouter = Router();
 pipelinesRouter.use(resolveTenant);
@@ -16,11 +17,14 @@ type Tx = Prisma.TransactionClient;
 const KEY = 'refill_cycles';
 
 const defaults = [
-  { systemStatus: 'to_notify', name: 'Por avisar', color: '#2563eb' },
+  // "Creado" es la columna de entrada del tablero: toda reposición nueva empieza ahí.
+  { systemStatus: 'to_notify', name: 'Creado', color: '#0891b2', isInitial: true },
   { systemStatus: 'notified', name: 'Avisado', color: '#d97706' },
   { systemStatus: 'confirmed', name: 'Confirmado', color: '#0d9488' },
+  { systemStatus: 'confirmed', name: 'Cancelado', color: '#dc2626' },
   { systemStatus: 'prepared', name: 'Preparado', color: '#7c3aed' },
-  { systemStatus: 'closed', name: 'Entregado / No retirado', color: '#475569' },
+  { systemStatus: 'closed', name: 'Entregado', color: '#475569' },
+  { systemStatus: 'prepared', name: 'Compra Externa', color: '#0284c7' },
 ] as const;
 
 /** Board column a cycle sits in; `closed` groups delivered and not-picked-up. Cancelled cycles have none. */
@@ -28,15 +32,15 @@ export const columnOf = (status: string) => (status === 'delivered' || status ==
 
 /**
  * Cycles per stage. A cycle belongs to the stage it points at when that stage is under the cycle's current
- * column; otherwise (no stage, or a stale one from before a status change) to the first stage of its column.
+ * column; otherwise (no stage, or a stale one from before a status change) to the default stage of its column.
  */
-async function stageCounts(tx: Tx, stages: { id: string; systemStatus: string }[]) {
+async function stageCounts(tx: Tx, stages: { id: string; systemStatus: string; isInitial: boolean }[]) {
   const groups = await tx.refillCycle.groupBy({ by: ['status', 'stageId'], _count: { _all: true } });
   const counts: Record<string, number> = {};
   for (const { status, stageId, _count } of groups) {
     const column = columnOf(status);
     if (!column) continue;
-    const chosen = stages.find((stage) => stage.id === stageId && stage.systemStatus === column) ?? stages.find((stage) => stage.systemStatus === column);
+    const chosen = stages.find((stage) => stage.id === stageId && stage.systemStatus === column) ?? defaultStageOf(stages.filter((stage) => stage.systemStatus === column));
     if (chosen) counts[chosen.id] = (counts[chosen.id] ?? 0) + _count._all;
   }
   return counts;
@@ -66,6 +70,7 @@ async function load(tx: Tx, organizationId: string) {
       description: stage.description,
       color: stage.color,
       position: stage.position,
+      is_initial: stage.isInitial,
       cycle_count: counts[stage.id] ?? 0,
     })),
   };

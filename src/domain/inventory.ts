@@ -75,8 +75,8 @@ export function actualRatePerDay(
 }
 
 /**
- * days_remaining_real = floor(balance / rate). Mirrors coverage.ts's
- * daysCovered: a partial day does not round up, and the same epsilon
+ * days_remaining_real = floor(balance / rate). A partial day does not round
+ * up (same flooring as coverage.ts), and the same epsilon
  * compensates for binary floating-point representations of decimal inputs.
  * A non-positive rate has no meaningful "days remaining" (nothing is being
  * consumed, or the input is invalid), so it returns null rather than

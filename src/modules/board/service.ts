@@ -9,6 +9,7 @@ import { findOrCreateSetting } from '../../infra/settings.js';
 import { paginate } from '../../infra/pagination.js';
 import type { z } from 'zod';
 import type { boardColumnsQuery, boardQuery, cycleListQuery } from '../../schemas/board.js';
+import { defaultStageOf, initialStageIds } from '../pipelines/initialStage.js';
 
 type Tx = Prisma.TransactionClient;
 type Tenant = NonNullable<Express.Request['tenant']>;
@@ -127,12 +128,15 @@ export function presentCard(
   );
   return {
     cycle_id: cycle.id,
+    numeric_id: cycle.numericId.toString(),
     treatment_id: treatment.id,
     version: cycle.version,
     status: cycle.status,
     stage_id: cycle.stageId,
     priority: cycle.priority,
     type: cycle.type,
+    created_at: cycle.createdAt.toISOString(),
+    pending_dose_schedule: (cycle.pendingDoseSchedule ?? null) as Record<string, string> | null,
     treatment_custom_values: treatment.customValues,
     patient: { id: treatment.patient.id, nombre: treatment.patient.fullName, full_name: treatment.patient.fullName },
     medication: {
@@ -143,6 +147,7 @@ export function presentCard(
       presentation: treatment.medication.presentation,
     },
     expected_on: cycle.expectedOn.toISOString().slice(0, 10),
+    expected_quantity: cycle.expectedQuantity.toString(),
     derived_status: coverage.status,
     days_remaining: coverage.daysRemaining,
     prescription_flag: coverage.prescriptionFlag,
@@ -283,6 +288,16 @@ export async function baseWhere(
   if (filters.branch_id) and.push({ branchId: filters.branch_id });
   if (Object.keys(treatment).length) and.push({ treatment: { is: treatment } });
   if (Object.keys(expectedOn).length) and.push({ expectedOn });
+  if (filters.created_from || filters.created_to) {
+    // El día se cuenta en la hora del usuario: medianoche local = medianoche UTC + desfase.
+    const shift = (filters.tz_offset ?? 0) * 60_000;
+    and.push({
+      createdAt: {
+        ...(filters.created_from ? { gte: new Date(dateOnly(filters.created_from).getTime() + shift) } : {}),
+        ...(filters.created_to ? { lt: new Date(dateOnly(filters.created_to).getTime() + shift + 86_400_000) } : {}),
+      },
+    });
+  }
   if (filters.derived_status) and.push(derivedWhere(filters.derived_status, context));
   return { AND: and };
 }
@@ -314,8 +329,23 @@ export function columnWhere(
   return { AND: [base, { status: column }] };
 }
 
-export function isBoardColumn(value: string): value is BoardColumn {
-  return (boardColumns as readonly string[]).includes(value);
+/** Carril del tablero: una columna de estado, o "created" ("Creado": todas las reposiciones del estado inicial; sustituye a la columna "Por avisar"). */
+export const CREATED_LANE = 'created';
+export type BoardLane = BoardColumn | typeof CREATED_LANE;
+
+export function isBoardColumn(value: string): value is BoardLane {
+  return value === CREATED_LANE || (boardColumns as readonly string[]).includes(value);
+}
+
+/** Filtro de un carril: "Creado" reúne todo el estado inicial (sin importar su etapa). */
+function laneWhere(
+  lane: BoardLane,
+  base: Prisma.RefillCycleWhereInput,
+  today: Date,
+  closedAt: Prisma.DateTimeFilter,
+): Prisma.RefillCycleWhereInput {
+  if (lane === CREATED_LANE) return columnWhere('to_notify', base, today);
+  return columnWhere(lane, base, today, closedAt);
 }
 
 export async function boardData(
@@ -328,8 +358,11 @@ export async function boardData(
     const today = todayOnly();
     const context = derivedContext(settings, today);
     const base = await baseWhere(tx, tenant, filters, context);
-    const columns = await Promise.all(boardColumns.map(async (column) => {
-      const where = columnWhere(column, base, today, closedWindow(filters, today));
+    const initialIds = await initialStageIds(tx);
+    // Con etapa inicial ("Creado") ese carril reemplaza a "Por avisar"; sin ella, queda la columna de estado.
+    const lanes: BoardLane[] = initialIds.length ? [CREATED_LANE, ...boardColumns.filter((column) => column !== 'to_notify')] : [...boardColumns];
+    const columns = await Promise.all(lanes.map(async (column) => {
+      const where = laneWhere(column, base, today, closedWindow(filters, today));
       const [count, dueToday, overdue, dueSoon, rows] = await Promise.all([
         tx.refillCycle.count({ where }),
         tx.refillCycle.count({ where: { AND: [where, { expectedOn: { lte: today } }] } }),
@@ -366,7 +399,7 @@ export async function boardData(
 
 export async function columnData(
   tenant: Tenant,
-  column: BoardColumn,
+  column: BoardLane,
   query: BoardListFilters,
 ) {
   return withTenant(tenant.organizationId, async (tx) => {
@@ -374,7 +407,7 @@ export async function columnData(
     const today = todayOnly();
     const context = derivedContext(settings, today);
     const base = await baseWhere(tx, tenant, query, context);
-    const where = columnWhere(column, base, today, closedWindow(query, today));
+    const where = laneWhere(column, base, today, closedWindow(query, today));
     const rows = await tx.refillCycle.findMany({
       where,
       include: cardInclude,
@@ -401,7 +434,6 @@ const dayRange = (from?: string, to?: string) => ({
 /** Table-only filters. Association sets combine with `match`; dates always narrow (AND). */
 function tableExtraWhere(query: z.infer<typeof cycleListQuery>): Prisma.RefillCycleWhereInput[] {
   const and: Prisma.RefillCycleWhereInput[] = [];
-  if (query.created_from || query.created_to) and.push({ createdAt: dayRange(query.created_from, query.created_to) });
   if (query.activity_from || query.activity_to) {
     // "some activity in the range": the cycle was touched between the two dates.
     and.push({ activities: { some: { occurredAt: dayRange(query.activity_from, query.activity_to) } } });
@@ -443,16 +475,38 @@ function tableOrder(sort?: string[]): Prisma.RefillCycleOrderByWithRelationInput
 
 /**
  * Cycles in one stage. A cycle is in a stage when it points at it from the stage's column, or when it is the
- * column's first stage and the cycle points at nothing (or at a stage of another column).
+ * column's default stage and the cycle points at nothing (or at a stage of another column).
  */
 async function stageWhere(tx: Tx, stageId: string): Promise<Prisma.RefillCycleWhereInput> {
   const stage = await tx.pipelineStage.findFirst({ where: { id: stageId } });
   if (!stage) throw new ApiError(400, 'UNKNOWN_STAGE', 'Etapa desconocida');
-  const siblings = await tx.pipelineStage.findMany({ where: { pipelineId: stage.pipelineId, systemStatus: stage.systemStatus }, orderBy: { position: 'asc' }, select: { id: true } });
+  const siblings = await tx.pipelineStage.findMany({ where: { pipelineId: stage.pipelineId, systemStatus: stage.systemStatus }, orderBy: { position: 'asc' }, select: { id: true, isInitial: true } });
   const statuses = stage.systemStatus === 'closed' ? ['delivered', 'not_picked_up'] : [stage.systemStatus];
   const inColumn = { status: { in: statuses as ('delivered' | 'not_picked_up')[] } };
-  if (siblings[0]?.id !== stage.id) return { AND: [inColumn, { stageId: stage.id }] };
+  if (defaultStageOf(siblings)?.id !== stage.id) return { AND: [inColumn, { stageId: stage.id }] };
   return { AND: [inColumn, { OR: [{ stageId: null }, { stageId: stage.id }, { stageId: { notIn: siblings.map((item) => item.id) } }] }] };
+}
+
+/**
+ * Cycles per board stage under the table's own filters (branch, search, ...),
+ * so the stage buttons add up to what the table shows. A cycle counts in the
+ * stage it points at when that stage is in its column, else in the column's first stage.
+ */
+async function countByStage(tx: Tx, where: Prisma.RefillCycleWhereInput) {
+  const stages = await tx.pipelineStage.findMany({
+    where: { pipeline: { key: 'refill_cycles' } },
+    orderBy: { position: 'asc' },
+    select: { id: true, systemStatus: true, isInitial: true },
+  });
+  const groups = await tx.refillCycle.groupBy({ by: ['status', 'stageId'], where, _count: { _all: true } });
+  const counts: Record<string, number> = Object.fromEntries(stages.map((stage) => [stage.id, 0]));
+  for (const { status, stageId, _count } of groups) {
+    const column = status === 'delivered' || status === 'not_picked_up' ? 'closed' : status;
+    const chosen = stages.find((stage) => stage.id === stageId && stage.systemStatus === column)
+      ?? defaultStageOf(stages.filter((stage) => stage.systemStatus === column));
+    if (chosen) counts[chosen.id] = (counts[chosen.id] ?? 0) + _count._all;
+  }
+  return counts;
 }
 
 export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQuery>) {
@@ -461,28 +515,28 @@ export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQ
     const today = todayOnly();
     const context = derivedContext(settings, today);
     const custom = await customFilter(tx, 'treatment', query.cp_key, query.cp_value);
-    const stage = query.stage_id ? [await stageWhere(tx, query.stage_id)] : [];
-    const base = { AND: [await baseWhere(tx, tenant, query, context), ...tableExtraWhere(query), ...stage, ...(custom ? [{ treatment: { is: { customValues: custom as Prisma.JsonFilter<'Treatment'> } } }] : [])] };
+    const stage = query.stage_id?.length
+      ? [{ OR: await Promise.all(query.stage_id.map((id) => stageWhere(tx, id))) }]
+      : [];
+    const baseWithoutStage = { AND: [await baseWhere(tx, tenant, query, context), ...tableExtraWhere(query), ...(custom ? [{ treatment: { is: { customValues: custom as Prisma.JsonFilter<'Treatment'> } } }] : [])] };
+    const base = { AND: [baseWithoutStage, ...stage] };
     /**
      * Without an explicit status the table mirrors the board exactly: the four
      * open columns plus the pickup outcomes closed today.
      */
+    const boardWindow: Prisma.RefillCycleWhereInput = {
+      OR: [
+        { status: { in: ['to_notify', 'notified', 'confirmed', 'prepared'] } },
+        {
+          status: { in: ['delivered', 'not_picked_up'] },
+          closedAt: closedWindow(query, today),
+        },
+      ],
+    };
     const where: Prisma.RefillCycleWhereInput = query.status
-      ? { AND: [base, { status: query.status }] }
-      : {
-        AND: [
-          base,
-          {
-            OR: [
-              { status: { in: ['to_notify', 'notified', 'confirmed', 'prepared'] } },
-              {
-                status: { in: ['delivered', 'not_picked_up'] },
-                closedAt: closedWindow(query, today),
-              },
-            ],
-          },
-        ],
-      };
+      ? { AND: [base, { status: { in: query.status } }] }
+      : { AND: [base, boardWindow] };
+    const stageCounts = await countByStage(tx, { AND: [baseWithoutStage, boardWindow] });
     const paged = await paginate(query, (args) => tx.refillCycle.findMany({
       where,
       include: cardInclude,
@@ -492,7 +546,8 @@ export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQ
     }), () => tx.refillCycle.count({ where }));
     const data = await presentCycleCards(tx, paged.data, settings, today);
     return {
-      status: query.status ?? null,
+      status: query.status?.join(',') ?? null,
+      stage_counts: stageCounts,
       data,
       total: paged.total,
       page: paged.page,

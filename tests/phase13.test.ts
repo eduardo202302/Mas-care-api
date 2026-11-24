@@ -82,7 +82,7 @@ describe.skipIf(!enabled)('phase 1.3 daily operations', () => {
       .expect(201);
     expect(delivered.body.idempotent_replay).toBe(false);
     expect(delivered.body.lastDeliveryOn.slice(0, 10)).toBe(iso(todayOnly));
-    expect(delivered.body.coverageEndOn.slice(0, 10)).toBe(iso(addDays(30)));
+    expect(delivered.body.coverageEndOn.slice(0, 10)).toBe(iso(addDays(29)));
     expect(delivered.body.next_cycle).toMatchObject({ status: 'to_notify' });
     expect(delivered.body.delivery).toMatchObject({ quantity: '30', pickedUpBy: 'patient', idempotencyKey: key });
 
@@ -125,7 +125,7 @@ describe.skipIf(!enabled)('phase 1.3 daily operations', () => {
     const delivered = await owner.post(`/api/v1/treatments/${treatment.id}/deliver`)
       .send({ quantity: 10, delivered_on: iso(todayOnly), picked_up_by: 'caregiver', picked_up_by_name: 'Ana' })
       .expect(201);
-    expect(delivered.body.coverageEndOn.slice(0, 10)).toBe(iso(addDays(10)));
+    expect(delivered.body.coverageEndOn.slice(0, 10)).toBe(iso(addDays(9)));
     expect(delivered.body.coverageManuallyAdjusted).toBe(false);
     expect(delivered.body.coverageAdjustReason).toBeNull();
     expect(delivered.body.delivery).toMatchObject({ pickedUpByName: 'Ana' });
@@ -305,7 +305,7 @@ describe.skipIf(!enabled)('phase 1.3 daily operations', () => {
     expect(preview.body.wa_me_url).toContain('https://wa.me/');
     expect(preview.body.consent_warning).not.toBeNull();
 
-    await owner.post(`/api/v1/treatments/${treatment.id}/notice-logged`).send({ channel: 'whatsapp' }).expect(201);
+    await owner.post(`/api/v1/treatments/${treatment.id}/notice-logged`).send({ channel: 'whatsapp', contact_name: 'Familiar', note: 'Confirmó que pasará a retirarlo' }).expect(201);
     const notices = await withTenant(context.organization.id, (tx) => tx.activity.findMany({ where: { patientId, type: 'notice' } }));
     expect(notices).toHaveLength(1);
 

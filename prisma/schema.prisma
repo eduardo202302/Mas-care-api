@@ -302,6 +302,20 @@ model Doctor {
   @@map("doctors")
 }
 
+/// Catálogo de unidades de dosis por organización (tableta, ml, ...). Los medicamentos guardan el nombre como texto.
+model DoseUnit {
+  id             String       @id @default(cuid())
+  organizationId String       @map("organization_id")
+  name           String
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, name])
+  @@map("dose_units")
+}
+
 model MedicalSpecialty {
   id             String            @id @default(cuid())
   organizationId String            @map("organization_id")
@@ -635,35 +649,37 @@ model Treatment {
 }
 
 model RefillCycle {
-  id                String            @id @default(cuid())
-  organizationId    String            @map("organization_id")
-  treatmentId       String            @map("treatment_id")
-  branchId          String            @map("branch_id")
-  status            RefillCycleStatus @default(to_notify)
-  expectedOn        DateTime          @map("expected_on") @db.Date
-  expectedQuantity  Decimal           @map("expected_quantity") @db.Decimal(10, 2)
-  suggestedNoticeOn DateTime?         @map("suggested_notice_on") @db.Date
-  boardPosition     Float?            @map("board_position") @db.DoublePrecision
-  version           Int               @default(1)
-  noticeAttempts    Int               @default(0) @map("notice_attempts")
-  closedAt          DateTime?         @map("closed_at")
-  stageId           String?           @map("stage_id")
-  priority          CyclePriority?
-  type              CycleType?
-  createdAt         DateTime          @default(now()) @map("created_at")
-  updatedAt         DateTime          @updatedAt @map("updated_at")
-  organization      Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  stage             PipelineStage?    @relation(fields: [stageId], references: [id], onDelete: Restrict)
-  treatment         Treatment         @relation(fields: [treatmentId], references: [id], onDelete: Cascade)
-  branch            Branch            @relation(fields: [branchId], references: [id], onDelete: Restrict)
-  deliveries        Delivery[]
-  activities        Activity[]
-  tasks             Task[]
-  incidents         Incident[]
-  outboxMessages    OutboxMessage[]
-  notices           Notice[]
-  whatsappInbound   WhatsappInbound[]
-  numericId         BigInt            @unique @default(dbgenerated("nextval('global_numeric_id_seq'::regclass)")) @map("numeric_id")
+  id                  String            @id @default(cuid())
+  organizationId      String            @map("organization_id")
+  treatmentId         String            @map("treatment_id")
+  branchId            String            @map("branch_id")
+  status              RefillCycleStatus @default(to_notify)
+  expectedOn          DateTime          @map("expected_on") @db.Date
+  expectedQuantity    Decimal           @map("expected_quantity") @db.Decimal(10, 2)
+  suggestedNoticeOn   DateTime?         @map("suggested_notice_on") @db.Date
+  boardPosition       Float?            @map("board_position") @db.DoublePrecision
+  version             Int               @default(1)
+  noticeAttempts      Int               @default(0) @map("notice_attempts")
+  closedAt            DateTime?         @map("closed_at")
+  stageId             String?           @map("stage_id")
+  priority            CyclePriority?
+  type                CycleType?
+  /// Cambio de la programación de dosis pedido en esta reposición; se aplica al tratamiento recién al marcarla entregada.
+  pendingDoseSchedule Json?             @map("pending_dose_schedule")
+  createdAt           DateTime          @default(now()) @map("created_at")
+  updatedAt           DateTime          @updatedAt @map("updated_at")
+  organization        Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  stage               PipelineStage?    @relation(fields: [stageId], references: [id], onDelete: Restrict)
+  treatment           Treatment         @relation(fields: [treatmentId], references: [id], onDelete: Cascade)
+  branch              Branch            @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  deliveries          Delivery[]
+  activities          Activity[]
+  tasks               Task[]
+  incidents           Incident[]
+  outboxMessages      OutboxMessage[]
+  notices             Notice[]
+  whatsappInbound     WhatsappInbound[]
+  numericId           BigInt            @unique @default(dbgenerated("nextval('global_numeric_id_seq'::regclass)")) @map("numeric_id")
 
   @@unique([organizationId, id])
   @@index([organizationId, treatmentId, status])
@@ -1561,6 +1577,7 @@ model Organization {
   customProperties   CustomProperty[]
   doctors            Doctor[]
   medicalSpecialties MedicalSpecialty[]
+  doseUnits          DoseUnit[]
   medicalCenters     MedicalCenter[]
   healthConditions   HealthCondition[]
   companyActivities  CompanyActivity[]
@@ -1744,6 +1761,8 @@ model PipelineStage {
   description    String?
   color          String
   position       Int
+  /// Etapa donde empieza toda reposición nueva ("Creado"). Sigue funcionando aunque se le cambie el nombre.
+  isInitial      Boolean       @default(false) @map("is_initial")
   pipeline       Pipeline      @relation(fields: [pipelineId], references: [id], onDelete: Cascade)
   cycles         RefillCycle[]
   numericId      BigInt        @unique @default(dbgenerated("nextval('global_numeric_id_seq'::regclass)")) @map("numeric_id")

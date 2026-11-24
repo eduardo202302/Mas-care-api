@@ -35,8 +35,9 @@ describe.skipIf(!enabled)('board: column totals and cycle creation', () => {
     await withTenant(context.organization.id, (tx) => tx.refillCycle.updateMany({ where: { treatmentId: treatment.id }, data: { status: 'cancelled', closedAt: new Date() } }));
     const after = (await agent.get(`/api/v1/cycles/eligible-treatments?q=${encodeURIComponent(`Fictional cycle ${suffix}`)}`).expect(200)).body.data as { id: string }[];
     expect(after.map((row) => row.id)).toContain(treatment.id);
-    const created = await agent.post('/api/v1/cycles').send({ treatment_id: treatment.id, status: 'confirmed' }).expect(201);
-    expect(created.body.status).toBe('confirmed');
+    const created = await agent.post('/api/v1/cycles').send({ treatment_id: treatment.id }).expect(201);
+    // Toda reposición nueva nace en "Por avisar" (etapa inicial "Creado").
+    expect(created.body.status).toBe('to_notify');
   });
 
   it('reports total, overdue and due-soon counts per column', async () => {
