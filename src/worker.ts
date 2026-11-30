@@ -11,6 +11,7 @@ import { sendNotice } from './jobs/sendNotice.js';
 import { generateDoseOccurrences } from './jobs/generateDoseOccurrences.js';
 import { doseReminders } from './jobs/doseReminders.js';
 import { inventoryAlerts } from './jobs/inventoryAlerts.js';
+import { createDueCycles } from './jobs/createDueCycles.js';
 import { JOBS, type JobName, type JobQueue, type SendNoticeData } from './jobs/types.js';
 import { trackRun } from './jobs/runLog.js';
 import { runScheduledAutomations } from './modules/automation/engine.js';
@@ -63,6 +64,7 @@ async function main() {
   await createQueue(JOBS.generateDoseOccurrences, 2);
   await createQueue(JOBS.doseReminders, 2);
   await createQueue(JOBS.inventoryAlerts, 2);
+  await createQueue(JOBS.createDueCycles, 2);
 
   // Cron jobs are idempotent by construction (outbox dedupe keys, unique open incidents).
   await boss.work(JOBS.planNotices, async () => {
@@ -121,6 +123,12 @@ async function main() {
       logger.info({ job: JOBS.doseReminders, ...summary }, 'job finished');
     });
   });
+  await boss.work(JOBS.createDueCycles, async () => {
+    await trackRun(JOBS.createDueCycles, async () => {
+      const summary = await createDueCycles();
+      logger.info({ job: JOBS.createDueCycles, ...summary }, 'job finished');
+    });
+  });
   await boss.work(JOBS.inventoryAlerts, async () => {
     await trackRun(JOBS.inventoryAlerts, async () => {
       const summary = await inventoryAlerts();
@@ -129,6 +137,8 @@ async function main() {
   });
 
   await boss.schedule(JOBS.planNotices, '*/15 * * * *');
+  // Cada hora: la fecha de aviso se compara con el día local de cada organización y crear la reposición es idempotente.
+  await boss.schedule(JOBS.createDueCycles, '0 * * * *');
   await boss.schedule(JOBS.processNoResponse, '*/15 * * * *');
   await boss.schedule(JOBS.scheduledRules, '0 * * * *');
   await boss.schedule(JOBS.processInbound, '* * * * *');

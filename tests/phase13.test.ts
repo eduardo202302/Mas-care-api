@@ -186,8 +186,8 @@ describe.skipIf(!enabled)('phase 1.3 daily operations', () => {
     const list = await owner.get(`/api/v1/dashboard/list?card=pending_pickups&branch_id=${branch.id}`).expect(200);
     expect(list.body.data.map((row: { treatment_id: string }) => row.treatment_id)).toContain(treatment.id);
 
-    await owner.post(`/api/v1/cycles/${cycle.id}/mark-not-picked-up`).expect(200)
-      .expect(({ body }) => expect(body).toMatchObject({ status: 'not_picked_up' }));
+    await owner.post(`/api/v1/cycles/${cycle.id}/close-external`).send({ quantity: 1, purchased_on: '2026-01-01', place: 'Farmacia X' }).expect(201)
+      .expect(({ body }) => expect(body.cycle).toMatchObject({ status: 'delivered' }));
     const cycles = await withTenant(context.organization.id, (tx) => tx.refillCycle.findMany({ where: { treatmentId: treatment.id } }));
     expect(cycles).toHaveLength(1);
     expect(cycles[0]!.closedAt).not.toBeNull();

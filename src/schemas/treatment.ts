@@ -16,7 +16,14 @@ const treatmentFields = {
   dose_per_intake: z.coerce.number().positive().max(99999.999),
   intakes_per_day: z.coerce.number().positive().max(999.999),
   quantity_per_cycle: z.coerce.number().positive().max(99999999.99),
+  /** Opciones del medicamento elegidas para este tratamiento; si faltan se usan las principales del medicamento. */
+  presentation: optionalText(160),
+  dose_unit: optionalText(40),
+  units_per_package: z.coerce.number().positive().max(999999.99).nullable().optional(),
   delivered_quantity: z.number().positive().max(99999999.99).nullable().optional(),
+  quantity_to_consume: z.number().positive().max(99999999.99).nullable().optional(),
+  /** Días antes del fin de cobertura en que se avisa; si falta se usa el de Parámetros de Tiempo. */
+  notice_lead_days: z.number().int().min(0).max(365).nullable().optional(),
   start_date: isoDate,
   end_date: isoDate.nullable().optional(),
   prescriber_name: optionalText(160),

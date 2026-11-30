@@ -4,8 +4,10 @@ import { fromNodeHeaders } from 'better-auth/node';
 import type { Prisma } from '@prisma/client';
 import { auth } from '../../infra/auth.js';
 import { prisma, withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds, numericIdMatches } from '../../lib/search.js';
 import { resolvePaging } from '../../infra/pagination.js';
 import { ApiError } from '../../infra/errors.js';
+import { invalidateTenantAccess } from '../../infra/tenant.js';
 import { generatePin } from '../../infra/pin-crypto.js';
 import { companyLinks, normalizeDomain } from '../../domain/company.js';
 import { companyLinkToken } from '../../infra/company-link.js';
@@ -62,6 +64,7 @@ const companySelect = {
   description: true,
   linkedinUrl: true,
   googleMapsApiKey: true,
+  businessHours: true,
   createdAt: true,
   updatedAt: true,
   _count: { select: { members: true, branches: true } },
@@ -132,17 +135,21 @@ companiesRouter.get('/', async (req, res, next) => {
     const query = companyListQuery.parse(req.query);
     // 'all' (or no value) lists active and inactive companies together.
     const statusFilter = query.status && query.status !== 'all' ? { status: query.status } : null;
+    // organization is not a tenant table (no RLS), so the plain client is used for the lookup.
+    const textIds = query.q ? await accentInsensitiveIds(prisma, 'organization', ['name', 'email', 'domain'], query.q) : [];
+    const numeric = query.q ? await numericIdMatches(prisma, 'organization', query.q) : null;
     const where: Prisma.OrganizationWhereInput | undefined = query.q || statusFilter
       ? {
           ...(statusFilter ?? {}),
           ...(query.q
             ? {
-                OR: [
-                  { name: { contains: query.q, mode: 'insensitive' } },
-                  { email: { contains: query.q, mode: 'insensitive' } },
-                  { domain: { contains: query.q, mode: 'insensitive' } },
-                  { pin: { contains: query.q } },
-                ],
+                OR: numeric?.exact
+                  ? [{ id: { in: numeric.ids } }]
+                  : [
+                    { id: { in: textIds } },
+                    { pin: { contains: query.q } },
+                    ...(numeric ? [{ id: { in: numeric.ids } }] : []),
+                  ],
               }
             : {}),
         }
@@ -230,6 +237,7 @@ companiesRouter.post('/', async (req, res, next) => {
           description: input.description ?? null,
           linkedinUrl: input.linkedinUrl ?? null,
           googleMapsApiKey: input.googleMapsApiKey ?? null,
+          ...(input.businessHours ? { businessHours: input.businessHours } : {}),
         },
         select: companySelect,
       });
@@ -283,10 +291,12 @@ companiesRouter.patch('/:id', async (req, res, next) => {
     if (input.description !== undefined) data.description = input.description ?? null;
     if (input.linkedinUrl !== undefined) data.linkedinUrl = input.linkedinUrl ?? null;
     if (input.googleMapsApiKey !== undefined) data.googleMapsApiKey = input.googleMapsApiKey ?? null;
+    if (input.businessHours !== undefined) data.businessHours = input.businessHours;
 
     let company;
     try {
       company = await prisma.organization.update({ where: { id }, data, select: companySelect });
+      invalidateTenantAccess(id);
     } catch (error) {
       if (isUniqueConflict(error)) {
         throw new ApiError(409, 'PIN_IN_USE', 'Ya existe una compañía con este PIN.', {

@@ -25,7 +25,8 @@ describe('menu catalog defaults', () => {
       expect(sql).toContain(`'${menuItemId(seed.key)}','${seed.key}',`);
       expect(sql).toContain(`'${seed.label}'`);
     }
-    expect(sql.match(/\('menu_/g)).toHaveLength(menuSeeds.length);
+    // +4: etapas, trabajos, existencias y propiedades los insertan migraciones pero el seed no los deja.
+    expect(sql.match(/\('menu_/g)).toHaveLength(menuSeeds.length + 4);
   });
 
   it('uses unique keys and paths and only one level of nesting', () => {

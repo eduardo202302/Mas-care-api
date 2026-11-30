@@ -59,11 +59,11 @@ const STOCK_STATUS_DEFINITION =
   'out_of_stock), o null si nunca se ha marcado el stock de esa combinación.';
 
 const PACKAGE_SIZE_NOTE =
-  'Medication.unitsPerPackage existe en el esquema (Decimal opcional, unidades por envase) y se usa aquí ' +
-  'para estimar estimated_packages = ceil(unidades / unitsPerPackage) tanto en delivered_units como en cada ' +
-  'horizonte de previsión. Cuando unitsPerPackage es null para ese medicamento (campo opcional, no todos los ' +
-  'medicamentos lo tienen capturado), estimated_packages se omite (no se envía en null) para ese medicamento ' +
-  'en vez de reportar un envase inventado.';
+  'Las unidades por envase salen del tratamiento (Treatment.unitsPerPackage, una de las opciones del medicamento) ' +
+  'o, si no tiene, de Medication.unitsPerPackage. estimated_packages = ceil(suma de unidades / unidades por ' +
+  'envase de cada tratamiento) tanto en delivered_units como en cada horizonte de previsión. Cuando ningún ' +
+  'tratamiento del grupo tiene unidades por envase (campo opcional), estimated_packages se omite (no se envía ' +
+  'en null) en vez de reportar un envase inventado.';
 
 type MedicationLite = { id: string; brandName: string | null; genericName: string | null; activeIngredient: string | null; presentation: string; unitsPerPackage: string | number | null };
 
@@ -71,12 +71,16 @@ function medicationName(medication: Pick<MedicationLite, 'brandName' | 'genericN
   return medication.brandName ?? medication.genericName ?? medication.activeIngredient ?? medication.presentation;
 }
 
-function estimatedPackages(units: number, unitsPerPackage: string | number | null): number | undefined {
-  if (unitsPerPackage === null) return undefined;
-  const size = Number(unitsPerPackage);
+/** Envases (sin redondear) que equivalen a `units`, o undefined si no se conoce el tamaño del envase. */
+function packagesFor(units: number, unitsPerPackage: string | number | { toString(): string } | null | undefined): number | undefined {
+  if (unitsPerPackage === null || unitsPerPackage === undefined) return undefined;
+  const size = Number(unitsPerPackage.toString());
   if (!Number.isFinite(size) || size <= 0) return undefined;
-  return Math.ceil(units / size);
+  return units / size;
 }
+
+const addPackages = (current: number | undefined, extra: number | undefined) =>
+  extra === undefined ? current : (current ?? 0) + extra;
 
 type Row = {
   medication_id: string;
@@ -85,7 +89,8 @@ type Row = {
   branch: string;
   label_color: string;
   delivered_units: number;
-  forecast: Record<string, { units: number }>;
+  delivered_packages?: number | undefined;
+  forecast: Record<string, { units: number; packages?: number | undefined }>;
   stock_status: 'in_stock' | 'low' | 'out_of_stock' | null;
 };
 
@@ -127,7 +132,7 @@ export async function getRefillsData(tx: Tx, branchIds: string[] | null, from: D
     select: {
       quantity: true,
       branchId: true,
-      treatment: { select: { medicationId: true, medication: { select: { id: true, brandName: true, genericName: true, activeIngredient: true, presentation: true, unitsPerPackage: true } } } },
+      treatment: { select: { medicationId: true, unitsPerPackage: true, medication: { select: { id: true, brandName: true, genericName: true, activeIngredient: true, presentation: true, unitsPerPackage: true } } } },
     },
   });
 
@@ -150,6 +155,7 @@ export async function getRefillsData(tx: Tx, branchIds: string[] | null, from: D
       stock_status: null,
     };
     row.delivered_units += Number(delivery.quantity);
+    row.delivered_packages = addPackages(row.delivered_packages, packagesFor(Number(delivery.quantity), delivery.treatment.unitsPerPackage ?? medication.unitsPerPackage));
     rows.set(key, row);
   }
 
@@ -166,7 +172,7 @@ export async function getRefillsData(tx: Tx, branchIds: string[] | null, from: D
       branchId: true,
       expectedOn: true,
       expectedQuantity: true,
-      treatment: { select: { medicationId: true, medication: { select: { id: true, brandName: true, genericName: true, activeIngredient: true, presentation: true, unitsPerPackage: true } } } },
+      treatment: { select: { medicationId: true, unitsPerPackage: true, medication: { select: { id: true, brandName: true, genericName: true, activeIngredient: true, presentation: true, unitsPerPackage: true } } } },
     },
   });
 
@@ -187,8 +193,9 @@ export async function getRefillsData(tx: Tx, branchIds: string[] | null, from: D
     const daysOut = Math.ceil((cycle.expectedOn.getTime() - today.getTime()) / (24 * 60 * 60 * 1000));
     for (const horizon of FORECAST_HORIZON_DAYS) {
       if (daysOut > horizon) continue;
-      const bucket = row.forecast[String(horizon)] ?? { units: 0 };
+      const bucket: { units: number; packages?: number | undefined } = row.forecast[String(horizon)] ?? { units: 0 };
       bucket.units += Number(cycle.expectedQuantity);
+      bucket.packages = addPackages(bucket.packages, packagesFor(Number(cycle.expectedQuantity), cycle.treatment.unitsPerPackage ?? medication.unitsPerPackage));
       row.forecast[String(horizon)] = bucket;
     }
     rows.set(key, row);
@@ -211,12 +218,11 @@ export async function getRefillsData(tx: Tx, branchIds: string[] | null, from: D
 
   const data: RefillsRow[] = [...rows.values()].map((row) => {
     const branchInfo = branchCache.get(row.branch_id);
-    const medication = medicationCache.get(row.medication_id)!;
-    const estDeliveredPackages = estimatedPackages(row.delivered_units, medication.unitsPerPackage);
+    const estDeliveredPackages = row.delivered_packages === undefined ? undefined : Math.ceil(row.delivered_packages);
     const forecast = Object.fromEntries(
       FORECAST_HORIZON_DAYS.map((horizon) => {
         const bucket = row.forecast[String(horizon)] ?? { units: 0 };
-        const packages = estimatedPackages(bucket.units, medication.unitsPerPackage);
+        const packages = bucket.packages === undefined ? undefined : Math.ceil(bucket.packages);
         return [
           String(horizon),
           { units: Math.round(bucket.units * 100) / 100, ...(packages !== undefined ? { estimated_packages: packages } : {}) },

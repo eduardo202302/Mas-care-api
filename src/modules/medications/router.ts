@@ -5,10 +5,11 @@ import { puede } from '../../domain/permissions.js';
 import { ApiError } from '../../infra/errors.js';
 import { paginate } from '../../infra/pagination.js';
 import { withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds, idMatchWhere } from '../../lib/search.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../infra/validate.js';
 import { record } from '../audit/record.js';
-import { medicationAttachmentParams, medicationCreate, medicationListQuery, medicationParams, medicationPatch } from '../../schemas/medication.js';
+import { medicationAttachmentParams, medicationCreate, medicationListQuery, medicationOptionRows, medicationParams, medicationPatch, withMedicationOptions } from '../../schemas/medication.js';
 import {
   medicationAttachmentAbsolutePath,
   medicationAttachmentKind,
@@ -38,26 +39,24 @@ medicationsRouter.get('/', validateQuery(medicationListQuery), async (req, res) 
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'medications:read');
   const query = res.locals.validatedQuery as z.infer<typeof medicationListQuery>;
-  const where: Prisma.MedicationWhereInput = {
-    ...(query.archived === 'all' ? {} : { archivedAt: query.archived === 'true' ? { not: null } : null }),
-    ...(query.q ? { OR: [
-      { brandName: { contains: query.q, mode: 'insensitive' } },
-      { genericName: { contains: query.q, mode: 'insensitive' } },
-      { activeIngredient: { contains: query.q, mode: 'insensitive' } },
-      { presentation: { contains: query.q, mode: 'insensitive' } },
-    ] } : {}),
-  };
-  const result = await withTenant(tenant.organizationId, (tx) => paginate(query, (args) => tx.medication.findMany({
-    where,
-    orderBy: [{ genericName: 'asc' }, { brandName: 'asc' }, { id: 'asc' }],
-    take: args.take,
-    skip: args.skip,
-    include: {
-      attachments: { where: { isPrimary: true }, select: { id: true }, take: 1 },
-      _count: { select: { treatments: { where: ongoingTreatmentWhere } } },
-    },
-    ...(args.cursor ? { cursor: { organizationId_id: { organizationId: tenant.organizationId, id: args.cursor } } } : {}),
-  }), () => tx.medication.count({ where })));
+  const result = await withTenant(tenant.organizationId, async (tx) => {
+    const textIds = query.q ? await accentInsensitiveIds(tx, 'medications', ['brand_name', 'generic_name', 'active_ingredient', 'presentation'], query.q) : [];
+    const where: Prisma.MedicationWhereInput = {
+      ...(query.archived === 'all' ? {} : { archivedAt: query.archived === 'true' ? { not: null } : null }),
+      ...(query.q ? await idMatchWhere(tx, 'medications', textIds, query.q) : {}),
+    };
+    return paginate(query, (args) => tx.medication.findMany({
+      where,
+      orderBy: [{ genericName: 'asc' }, { brandName: 'asc' }, { id: 'asc' }],
+      take: args.take,
+      skip: args.skip,
+      include: {
+        attachments: { where: { isPrimary: true }, select: { id: true }, take: 1 },
+        _count: { select: { treatments: { where: ongoingTreatmentWhere } } },
+      },
+      ...(args.cursor ? { cursor: { organizationId_id: { organizationId: tenant.organizationId, id: args.cursor } } } : {}),
+    }), () => tx.medication.count({ where }));
+  });
   res.json({
     ...result,
     data: result.data.map(({ attachments, _count, ...medication }) => ({
@@ -110,7 +109,7 @@ medicationsRouter.post('/', validateBody(medicationCreate), async (req, res) => 
   requirePermission(tenant.permissions, 'medications:write');
   const input = req.body as z.infer<typeof medicationCreate>;
   const medication = await withTenant(tenant.organizationId, async (tx) => {
-    const data = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined));
+    const data = Object.fromEntries(Object.entries(withMedicationOptions(input)).filter(([, value]) => value !== undefined));
     const created = await tx.medication.create({ data: { ...data, organizationId: tenant.organizationId } as Prisma.MedicationUncheckedCreateInput });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'medication.create', subjectId: created.id });
     return created;
@@ -257,9 +256,28 @@ medicationsRouter.patch('/:id', validateParams(medicationParams), validateBody(m
     if (!candidate.brandName && !candidate.genericName && !candidate.activeIngredient) {
       throw new ApiError(400, 'MEDICATION_NAME_REQUIRED', 'At least one medication name must remain');
     }
+    // Un cambio suelto de presentación/unidad/contenido edita la opción principal y conserva las demás.
+    const touchesPrimary = input.presentation !== undefined || input.doseUnit !== undefined || input.unitsPerPackage !== undefined;
+    const merged = input.options || !touchesPrimary
+      ? input
+      : (() => {
+        const [first, ...others] = medicationOptionRows(current);
+        const { presentation, doseUnit, unitsPerPackage, ...rest } = input;
+        return {
+          ...rest,
+          options: [
+            {
+              presentation: presentation ?? first!.presentation,
+              doseUnit: doseUnit ?? first!.doseUnit,
+              unitsPerPackage: unitsPerPackage === undefined ? first!.unitsPerPackage : unitsPerPackage,
+            },
+            ...others,
+          ].filter((row): row is { presentation: string; doseUnit: string; unitsPerPackage: number } => row.unitsPerPackage !== null),
+        };
+      })();
     const updated = await tx.medication.update({
       where: { organizationId_id: { organizationId: tenant.organizationId, id } },
-      data: Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)) as Prisma.MedicationUncheckedUpdateInput,
+      data: Object.fromEntries(Object.entries(withMedicationOptions(merged)).filter(([, value]) => value !== undefined)) as Prisma.MedicationUncheckedUpdateInput,
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'medication.update', subjectId: id });
     return updated;

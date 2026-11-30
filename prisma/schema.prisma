@@ -239,6 +239,10 @@ model Medication {
   presentation     String
   doseUnit         String                 @default("tablet") @map("dose_unit")
   unitsPerPackage  Decimal?               @map("units_per_package") @db.Decimal(8, 2)
+  /// Opciones del medicamento; presentation/doseUnit/unitsPerPackage guardan la primera de cada lista.
+  presentations          String[]         @default([])
+  doseUnits              String[]         @default([]) @map("dose_units")
+  unitsPerPackageOptions Decimal[]        @default([]) @map("units_per_package_options") @db.Decimal(8, 2)
   createdAt        DateTime               @default(now()) @map("created_at")
   updatedAt        DateTime               @updatedAt @map("updated_at")
   archivedAt       DateTime?              @map("archived_at")
@@ -596,7 +600,12 @@ model Treatment {
   dosePerIntake            Decimal                    @map("dose_per_intake") @db.Decimal(8, 3)
   intakesPerDay            Decimal                    @map("intakes_per_day") @db.Decimal(6, 3)
   quantityPerCycle         Decimal                    @map("quantity_per_cycle") @db.Decimal(10, 2)
-  deliveredQuantity        Decimal?                   @map("delivered_quantity") @db.Decimal(10, 2)
+  presentation             String?
+  doseUnit                 String?                    @map("dose_unit")
+  unitsPerPackage          Decimal?                   @map("units_per_package") @db.Decimal(8, 2)
+  deliveredQuantity       Decimal?                   @map("delivered_quantity") @db.Decimal(10, 2)
+  quantityToConsume       Decimal?                   @map("quantity_to_consume") @db.Decimal(10, 2)
+  noticeLeadDays          Int?                       @map("notice_lead_days")
   startDate                DateTime                   @map("start_date") @db.Date
   endDate                  DateTime?                  @map("end_date") @db.Date
   prescriberName           String?                    @map("prescriber_name")
@@ -649,29 +658,31 @@ model Treatment {
 }
 
 model RefillCycle {
-  id                  String            @id @default(cuid())
-  organizationId      String            @map("organization_id")
-  treatmentId         String            @map("treatment_id")
-  branchId            String            @map("branch_id")
-  status              RefillCycleStatus @default(to_notify)
-  expectedOn          DateTime          @map("expected_on") @db.Date
-  expectedQuantity    Decimal           @map("expected_quantity") @db.Decimal(10, 2)
-  suggestedNoticeOn   DateTime?         @map("suggested_notice_on") @db.Date
-  boardPosition       Float?            @map("board_position") @db.DoublePrecision
-  version             Int               @default(1)
-  noticeAttempts      Int               @default(0) @map("notice_attempts")
-  closedAt            DateTime?         @map("closed_at")
-  stageId             String?           @map("stage_id")
+  id                  String             @id @default(cuid())
+  organizationId      String             @map("organization_id")
+  treatmentId         String             @map("treatment_id")
+  branchId            String             @map("branch_id")
+  status              RefillCycleStatus  @default(to_notify)
+  expectedOn          DateTime           @map("expected_on") @db.Date
+  expectedQuantity    Decimal            @map("expected_quantity") @db.Decimal(10, 2)
+  suggestedNoticeOn   DateTime?          @map("suggested_notice_on") @db.Date
+  boardPosition       Float?             @map("board_position") @db.DoublePrecision
+  version             Int                @default(1)
+  noticeAttempts      Int                @default(0) @map("notice_attempts")
+  closedAt            DateTime?          @map("closed_at")
+  stageId             String?            @map("stage_id")
+  createdByUserId     String?            @map("created_by_user_id")
   priority            CyclePriority?
   type                CycleType?
   /// Cambio de la programación de dosis pedido en esta reposición; se aplica al tratamiento recién al marcarla entregada.
-  pendingDoseSchedule Json?             @map("pending_dose_schedule")
-  createdAt           DateTime          @default(now()) @map("created_at")
-  updatedAt           DateTime          @updatedAt @map("updated_at")
-  organization        Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  stage               PipelineStage?    @relation(fields: [stageId], references: [id], onDelete: Restrict)
-  treatment           Treatment         @relation(fields: [treatmentId], references: [id], onDelete: Cascade)
-  branch              Branch            @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  pendingDoseSchedule Json?              @map("pending_dose_schedule")
+  createdAt           DateTime           @default(now()) @map("created_at")
+  updatedAt           DateTime           @updatedAt @map("updated_at")
+  organization        Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  stage               PipelineStage?     @relation(fields: [stageId], references: [id], onDelete: Restrict)
+  createdBy           User?              @relation("CycleCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  treatment           Treatment          @relation(fields: [treatmentId], references: [id], onDelete: Cascade)
+  branch              Branch             @relation(fields: [branchId], references: [id], onDelete: Restrict)
   deliveries          Delivery[]
   activities          Activity[]
   tasks               Task[]
@@ -679,7 +690,8 @@ model RefillCycle {
   outboxMessages      OutboxMessage[]
   notices             Notice[]
   whatsappInbound     WhatsappInbound[]
-  numericId           BigInt            @unique @default(dbgenerated("nextval('global_numeric_id_seq'::regclass)")) @map("numeric_id")
+  statusEvents        CycleStatusEvent[]
+  numericId           BigInt             @unique @default(dbgenerated("nextval('global_numeric_id_seq'::regclass)")) @map("numeric_id")
 
   @@unique([organizationId, id])
   @@index([organizationId, treatmentId, status])
@@ -689,6 +701,33 @@ model RefillCycle {
   @@index([organizationId, branchId, status, boardPosition])
   @@index([organizationId, stageId])
   @@map("refill_cycles")
+}
+
+/// Historial del seguimiento de una reposición: una fila por cambio de estado, con fecha y hora y los datos pedidos en ese paso.
+model CycleStatusEvent {
+  id             String      @id @default(cuid())
+  organizationId String      @map("organization_id")
+  cycleId        String      @map("cycle_id")
+  treatmentId    String      @map("treatment_id")
+  fromState      String?     @map("from_state")
+  toState        String      @map("to_state")
+  occurredAt     DateTime    @default(now()) @map("occurred_at")
+  userId         String?     @map("user_id")
+  channel        String?
+  contactName    String?     @map("contact_name")
+  note           String?     @db.Text
+  deliveredBy    String?     @map("delivered_by")
+  pharmacy       String?
+  purchasedOn    DateTime?   @map("purchased_on") @db.Date
+  pickupOn       DateTime?   @map("pickup_on") @db.Date
+  pickupAt       DateTime?   @map("pickup_at") @db.Timestamptz(6)
+  deliveredAt    DateTime?   @map("delivered_at") @db.Timestamptz(6)
+  quantity       Decimal?    @db.Decimal(10, 2)
+  cycle          RefillCycle @relation(fields: [cycleId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, id])
+  @@index([organizationId, cycleId, occurredAt])
+  @@map("cycle_status_events")
 }
 
 enum OutboxStatus {
@@ -1424,6 +1463,7 @@ model User {
   recordedConsents          PatientConsent[]
   recordedConditions        PatientCondition[]
   responsibleTreatments     Treatment[]           @relation("TreatmentResponsible")
+  createdCycles             RefillCycle[]         @relation("CycleCreatedBy")
   recordedDeliveries        Delivery[]            @relation("DeliveryRecordedBy")
   activities                Activity[]
   companyActivities         CompanyActivity[]
@@ -1547,6 +1587,7 @@ model Organization {
   description        String?
   linkedinUrl        String?             @map("linkedin_url")
   googleMapsApiKey   String?             @map("google_maps_api_key")
+  businessHours      Json?               @map("business_hours")
   updatedAt          DateTime            @default(now()) @updatedAt @map("updated_at")
   members            Member[]
   invitations        Invitation[]

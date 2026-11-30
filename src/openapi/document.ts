@@ -135,7 +135,7 @@ const Consent = registry.register('PatientConsent', z.object({ id: z.string(), o
 const Activity = registry.register('Activity', z.object({ id: z.string(), organizationId: z.string(), type: z.string(), patientId: z.string(), treatmentId: z.string().nullable(), cycleId: z.string().nullable(), body: z.string(), metadata: z.record(z.string(), z.unknown()), authorId: z.string(), occurredAt: z.date() }));
 const ActivityInput = registry.register('ActivityInput', activityInput);
 const ActivityListQuery = registry.register('ActivityListQuery', activityListQuery);
-const Medication = registry.register('Medication', z.object({ id: z.string(), numericId: z.string(), organizationId: z.string(), brandName: z.string().nullable(), genericName: z.string().nullable(), activeIngredient: z.string().nullable(), presentation: z.string(), doseUnit: z.string(), unitsPerPackage: z.union([z.string(), z.number()]).nullable(), archivedAt: z.date().nullable(), primaryImageId: z.string().nullable().optional(), treatmentCount: z.number().int().optional() }));
+const Medication = registry.register('Medication', z.object({ id: z.string(), numericId: z.string(), organizationId: z.string(), brandName: z.string().nullable(), genericName: z.string().nullable(), activeIngredient: z.string().nullable(), presentation: z.string(), doseUnit: z.string(), unitsPerPackage: z.union([z.string(), z.number()]).nullable(), presentations: z.array(z.string()), doseUnits: z.array(z.string()), unitsPerPackageOptions: z.array(z.union([z.string(), z.number()])), archivedAt: z.date().nullable(), primaryImageId: z.string().nullable().optional(), treatmentCount: z.number().int().optional() }));
 const MedicationPatient = registry.register('MedicationPatient', z.object({ treatmentId: z.string(), startDate: z.date(), status: z.enum(['active', 'paused']), patientId: z.string(), patientNumericId: z.string(), fullName: z.string(), phone: z.string().nullable(), phoneHasWhatsapp: z.boolean(), city: z.string().nullable() }));
 const MedicationCreate = registry.register('MedicationCreate', medicationCreate);
 const MedicationPatch = registry.register('MedicationPatch', medicationPatch);
@@ -163,9 +163,12 @@ const Treatment = registry.register('Treatment', z.object({
   id: z.string(), numericId: z.string(), organizationId: z.string(), patientId: z.string(), medicationId: z.string(), branchId: z.string(),
   name: z.string().nullable(),
   prescriptionGroupId: z.string().nullable(),
+  presentation: z.string().nullable(), doseUnit: z.string().nullable(), unitsPerPackage: z.union([z.string(), z.number()]).nullable(),
   responsibleUserId: z.string().nullable(), dosePerIntake: z.union([z.string(), z.number()]),
   intakesPerDay: z.union([z.string(), z.number()]), quantityPerCycle: z.union([z.string(), z.number()]),
   deliveredQuantity: z.union([z.string(), z.number()]).nullable(),
+  quantityToConsume: z.union([z.string(), z.number()]).nullable(),
+  noticeLeadDays: z.number().int().nullable(),
   startDate: z.date(), endDate: z.date().nullable(), prescriberName: z.string().nullable(),
   prescriberDoctorId: z.string().nullable(),
   prescriptionExpiresOn: z.date().nullable(), status: z.enum(['active', 'paused', 'finished']),
@@ -246,6 +249,7 @@ const BoardCard = registry.register('BoardCard', z.object({
   responsible: z
     .object({ id: z.string(), nombre: z.string(), name: z.string() })
     .nullable(),
+  created_by: z.object({ id: z.string(), nombre: z.string() }).nullable(),
   branch: z.object({ id: z.string(), nombre: z.string(), name: z.string(), label_color: z.string() }),
   stock_level: z.enum(stockLevels).nullable(),
   stock_reviewed_at: z.string().nullable(),
@@ -583,6 +587,10 @@ registry.registerPath({
   responses: { 200: { description: 'Organization settings', content: { 'application/json': { schema: Settings } } }, 403: { description: 'Owner or admin required', content: { 'application/json': { schema: ErrorResponse } } } },
 });
 registry.registerPath({
+  method: 'get', path: '/api/v1/settings/notice-lead-days', summary: 'Read the default replenishment notice days (for treatment forms)', security: [{ cookieAuth: [] }],
+  responses: { 200: { description: 'Default notice lead days', content: { 'application/json': { schema: z.object({ notice_lead_days: z.number().int() }) } } }, 403: { description: 'Forbidden', content: { 'application/json': { schema: ErrorResponse } } } },
+});
+registry.registerPath({
   method: 'patch', path: '/api/v1/settings', summary: 'Update coverage thresholds', security: [{ cookieAuth: [] }],
   request: { body: { content: { 'application/json': { schema: SettingsPatch } } } },
   responses: { 200: { description: 'Updated organization settings', content: { 'application/json': { schema: Settings } } }, 400: { description: 'due_soon_days must be less than upcoming_days', content: { 'application/json': { schema: ErrorResponse } } }, 403: { description: 'Owner or admin required', content: { 'application/json': { schema: ErrorResponse } } } },
@@ -637,7 +645,7 @@ const InventoryEntryDto = registry.register('InventoryEntry', z.object({
   quantityDelta: z.union([z.string(), z.number()]), note: z.string().nullable(), recordedBy: z.string(), createdAt: z.date(),
 }));
 const InventorySummary = registry.register('InventorySummary', z.object({
-  balance: z.number(), balance_real: z.number(), consumed_unlogged: z.number(),
+  balance: z.number(), balance_real: z.number(), purchased: z.number(), consumed_unlogged: z.number(),
   rate_per_day: z.number(), rate_source: z.enum(['actual', 'scheduled']),
   days_remaining_real: z.number().nullable(), low_inventory_threshold: z.string().nullable(), is_low: z.boolean(),
   exhausted_on: z.string().nullable(),
@@ -683,6 +691,7 @@ registry.registerPath({ method: 'post', path: '/api/v1/treatments/{id}/doses/{do
 registry.registerPath({ method: 'post', path: '/api/v1/treatments/{id}/doses/{doseLogId}/reschedule', summary: 'Close this occurrence and open a new one at a different time', security: [{ cookieAuth: [] }], request: { params: z.object({ id: BranchId, doseLogId: DoseLogId }), body: { content: { 'application/json': { schema: DoseRescheduleInputDoc } } } }, responses: { 200: { description: 'Updated dose log and the new one it opened', content: { 'application/json': { schema: DoseLogDto } } }, 409: { description: 'Not scheduled, retroactive, or a conflicting occurrence already exists', content: { 'application/json': { schema: ErrorResponse } } } } });
 registry.registerPath({ method: 'post', path: '/api/v1/treatments/{id}/doses/{doseLogId}/correct', summary: 'Revert a taken/skipped/rescheduled dose back to scheduled, reversing any inventory it consumed', security: [{ cookieAuth: [] }], request: { params: z.object({ id: BranchId, doseLogId: DoseLogId }), body: { content: { 'application/json': { schema: DoseCorrectInputDoc } } } }, responses: { 200: { description: 'Reverted dose log', content: { 'application/json': { schema: DoseLogDto } } }, 409: { description: 'Nothing to correct', content: { 'application/json': { schema: ErrorResponse } } } } });
 registry.registerPath({ method: 'get', path: '/api/v1/treatments/{id}/inventory', summary: 'Balance, consumption rate and days remaining for a treatment', security: [{ cookieAuth: [] }], request: { params: z.object({ id: BranchId }) }, responses: { 200: { description: 'Inventory summary', content: { 'application/json': { schema: InventorySummary } } }, 404: { description: 'Treatment not found', content: { 'application/json': { schema: ErrorResponse } } } } });
+registry.registerPath({ method: 'get', path: '/api/v1/treatments/{id}/last-purchase', summary: 'Where the treatment was last purchased', security: [{ cookieAuth: [] }], request: { params: z.object({ id: BranchId }) }, responses: { 200: { description: 'Last purchase origin', content: { 'application/json': { schema: z.object({ origin: z.enum(['ours', 'external']).nullable(), place: z.string().nullable(), purchased_on: z.string().nullable(), quantity: z.number().nullable() }) } } } } });
 registry.registerPath({ method: 'get', path: '/api/v1/treatments/{id}/inventory/entries', summary: 'Paginated inventory ledger history', security: [{ cookieAuth: [] }], request: { params: z.object({ id: BranchId }), query: z.object({ limit: z.coerce.number().optional(), cursor: z.string().optional() }) }, responses: { 200: { description: 'Ledger entries', content: { 'application/json': { schema: z.object({ data: z.array(InventoryEntryDto), next_cursor: z.string().nullable() }) } } } } });
 registry.registerPath({ method: 'post', path: '/api/v1/treatments/{id}/external-purchases', summary: 'Record a purchase made outside the pharmacy, adding to the balance', security: [{ cookieAuth: [] }], request: { params: z.object({ id: BranchId }), body: { content: { 'application/json': { schema: ExternalPurchaseInputDoc } } } }, responses: { 201: { description: 'Purchase and the inventory entry it created', content: { 'application/json': { schema: z.object({ purchase: ExternalPurchaseDto, inventory_entry: InventoryEntryDto }) } } }, 404: { description: 'Treatment not found', content: { 'application/json': { schema: ErrorResponse } } } } });
 registry.registerPath({ method: 'post', path: '/api/v1/treatments/{id}/inventory/adjust', summary: 'Manual inventory adjustment (e.g. expired stock), positive or negative', security: [{ cookieAuth: [] }], request: { params: z.object({ id: BranchId }), body: { content: { 'application/json': { schema: InventoryAdjustInputDoc } } } }, responses: { 201: { description: 'The adjustment entry', content: { 'application/json': { schema: InventoryEntryDto } } }, 404: { description: 'Treatment not found', content: { 'application/json': { schema: ErrorResponse } } } } });
@@ -694,13 +703,41 @@ registry.registerPath({
 });
 registry.registerPath({
   method: 'post', path: '/api/v1/cycles/{id}/close-external', summary: 'Close a cycle whose medication was bought elsewhere', security: [{ cookieAuth: [] }],
-  request: { params: z.object({ id: BranchId }), body: { content: { 'application/json': { schema: z.object({ outcome: z.enum(['delivered', 'not_picked_up']), quantity: z.coerce.number().positive(), purchased_on: z.string().date(), place: z.string().max(160).nullable().optional(), notes: z.string().max(5000).nullable().optional() }) } } } },
+  request: { params: z.object({ id: BranchId }), body: { content: { 'application/json': { schema: z.object({ quantity: z.coerce.number().positive(), purchased_on: z.string().date(), place: z.string().max(160).nullable().optional(), notes: z.string().max(5000).nullable().optional() }) } } } },
   responses: { 201: { description: 'Cycle closed with an external purchase', content: { 'application/json': { schema: z.object({ cycle: z.record(z.string(), z.unknown()), purchase: z.record(z.string(), z.unknown()), next_cycle: z.record(z.string(), z.unknown()).nullable() }) } } }, 403: { description: 'Forbidden', content: { 'application/json': { schema: ErrorResponse } } }, 404: { description: 'Cycle not found', content: { 'application/json': { schema: ErrorResponse } } }, 409: { description: 'Cycle already closed', content: { 'application/json': { schema: ErrorResponse } } } },
 });
+const FollowUpState = z.enum(['creado', 'avisado', 'confirmado', 'cancelado', 'preparado', 'entregado_mensajero', 'entregado', 'entregado_domicilio', 'entregado_cliente', 'compra_externa']);
+const FollowUpPayload = z.object({
+  cycle_id: z.string(), version: z.number().int(), current_state: FollowUpState, allowed_next: z.array(FollowUpState), closed: z.boolean(),
+  events: z.array(z.object({
+    id: z.string(), from_state: z.string().nullable(), to_state: z.string(), occurred_at: z.string().datetime(),
+    user: z.object({ id: z.string(), name: z.string() }).nullable(),
+    channel: z.string().nullable(), contact_name: z.string().nullable(), note: z.string().nullable(), delivered_by: z.string().nullable(),
+    pharmacy: z.string().nullable(), purchased_on: z.string().nullable(), pickup_on: z.string().nullable(), pickup_at: z.string().nullable(), delivered_at: z.string().nullable(), quantity: z.number().nullable(),
+  })),
+});
 registry.registerPath({
-  method: 'post', path: '/api/v1/cycles/{id}/mark-not-picked-up', summary: 'Close an open cycle because the patient did not pick it up', security: [{ cookieAuth: [] }],
+  method: 'get', path: '/api/v1/cycles/{id}/follow-up', summary: 'Current follow-up state, allowed next states and dated state history of a cycle', security: [{ cookieAuth: [] }],
   request: { params: z.object({ id: BranchId }) },
-  responses: { 200: { description: 'Closed cycle' }, 403: { description: 'Forbidden', content: { 'application/json': { schema: ErrorResponse } } }, 404: { description: 'Cycle not found', content: { 'application/json': { schema: ErrorResponse } } }, 409: { description: 'Cycle is already closed', content: { 'application/json': { schema: ErrorResponse } } } },
+  responses: { 200: { description: 'Follow-up state and history', content: { 'application/json': { schema: FollowUpPayload } } }, 403: { description: 'Forbidden', content: { 'application/json': { schema: ErrorResponse } } }, 404: { description: 'Cycle not found', content: { 'application/json': { schema: ErrorResponse } } } },
+});
+registry.registerPath({
+  method: 'post', path: '/api/v1/cycles/{id}/follow-up', summary: 'Move a cycle to the next follow-up state and store its date, time and step data', security: [{ cookieAuth: [] }],
+  request: {
+    params: z.object({ id: BranchId }),
+    body: { content: { 'application/json': { schema: z.object({
+      to_state: FollowUpState, expected_version: z.number().int().min(0),
+      channel: z.enum(['whatsapp', 'email', 'telegram', 'call']).nullable().optional(), contact_name: z.string().max(160).nullable().optional(), note: z.string().max(2000).nullable().optional(),
+      delivered_by: z.string().max(160).nullable().optional(), delivered_on: z.string().date().nullable().optional(), pickup_on: z.string().date().nullable().optional(), pickup_at: z.string().datetime().nullable().optional(), delivered_at: z.string().datetime().nullable().optional(), picked_up_by: z.enum(['patient', 'caregiver', 'home_delivery', 'other']).nullable().optional(),
+      pharmacy: z.string().max(160).nullable().optional(), purchased_on: z.string().date().nullable().optional(), quantity: z.number().positive().nullable().optional(), confirm_out_of_stock: z.boolean().optional(),
+    }) } } },
+  },
+  responses: {
+    200: { description: 'New follow-up state and history', content: { 'application/json': { schema: FollowUpPayload.extend({ warnings: z.array(z.object({ code: z.string(), message: z.string() })), incident_id: z.string().nullable() }) } } },
+    400: { description: 'Invalid transition or missing step data', content: { 'application/json': { schema: ErrorResponse } } },
+    403: { description: 'Forbidden', content: { 'application/json': { schema: ErrorResponse } } }, 404: { description: 'Cycle not found', content: { 'application/json': { schema: ErrorResponse } } },
+    409: { description: 'Stale version or closed cycle', content: { 'application/json': { schema: ErrorResponse } } }, 422: { description: 'Out of stock; confirm to continue', content: { 'application/json': { schema: ErrorResponse } } },
+  },
 });
 registry.registerPath({
   method: 'get', path: '/api/v1/dashboard', summary: 'Daily dashboard counts and short lists', security: [{ cookieAuth: [] }],

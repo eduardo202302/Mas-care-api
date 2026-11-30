@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { pagingFields } from '../infra/pagination.js';
 import { normalizeDomain } from '../domain/company.js';
+import { hasOpenDay, weeklySchedule } from './schedule.js';
 
 export const companyStatuses = ['active', 'inactive'] as const;
 
@@ -80,6 +81,7 @@ export const companyCreate = z
       .optional()
       .or(z.literal('').transform(() => undefined)),
     googleMapsApiKey: optionalText(500),
+    businessHours: weeklySchedule.refine(hasOpenDay, { message: 'Abre al menos un día.' }).optional(),
   })
   .strict();
 

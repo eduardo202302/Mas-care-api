@@ -4,8 +4,10 @@ import { z } from 'zod';
 import {
   addDays,
   calculateCoverageEndOn,
+  coverageEndFromDeliveries,
   deriveCoverage,
   isPrescriptionExpired,
+  lastDoseOffsetDays,
   subtractDays,
   toDateOnly,
   unitsPerDay,
@@ -27,6 +29,8 @@ import {
 } from '../../infra/fileStorage.js';
 import { DEFAULT_ROWS } from '../../infra/pagination.js';
 import { withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds, numericIdMatches } from '../../lib/search.js';
+import { accessibleBranchIds } from '../../infra/branch-scope.js';
 import { findOrCreateSetting } from '../../infra/settings.js';
 import { initialStageId } from '../pipelines/initialStage.js';
 import { resolveTenant } from '../../infra/tenant.js';
@@ -56,6 +60,8 @@ import {
   doseTakeInput,
 } from '../../schemas/dose.js';
 import { assertNotCancelled } from '../pipelines/cancelledStage.js';
+import { deriveFollowUpState, recordStatusEvent } from '../cycles/followUp.js';
+import { medicationOptionRows } from '../../schemas/medication.js';
 import { externalPurchaseInput } from '../../schemas/external-purchase.js';
 import { inventoryAdjustInput, inventoryEntriesQuery, inventoryThresholdInput } from '../../schemas/inventory.js';
 import {
@@ -183,9 +189,22 @@ async function assertResponsibleMember(tx: Tx, organizationId: string, userId?: 
   if (!member) throw new ApiError(400, 'INVALID_RESPONSIBLE_USER', 'Responsible user must belong to this organization');
 }
 
-async function assertMedication(tx: Tx, medicationId: string) {
-  const medication = await tx.medication.findFirst({ where: { id: medicationId, archivedAt: null }, select: { id: true } });
+/**
+ * Presentación del tratamiento: debe ser una de las del medicamento, y de ella
+ * salen su unidad de dosis y sus unidades por envase. Con `useDefaults`, si no
+ * se indica, toma la principal (al crear o al cambiar de medicamento).
+ */
+async function resolveMedicationChoice(tx: Tx, medicationId: string, presentation: string | null | undefined, useDefaults: boolean) {
+  const medication = await tx.medication.findFirst({
+    where: { id: medicationId, archivedAt: null },
+    select: { presentation: true, doseUnit: true, unitsPerPackage: true, presentations: true, doseUnits: true, unitsPerPackageOptions: true },
+  });
   if (!medication) throw new ApiError(400, 'INVALID_MEDICATION', 'Medication not found');
+  if (!presentation && !useDefaults) return {};
+  const rows = medicationOptionRows(medication);
+  const row = presentation ? rows.find((candidate) => candidate.presentation === presentation) : rows[0];
+  if (!row) throw new ApiError(400, 'INVALID_PRESENTATION', 'La presentación no pertenece al medicamento');
+  return { presentation: row.presentation, doseUnit: row.doseUnit, unitsPerPackage: row.unitsPerPackage };
 }
 
 async function assertBranch(tx: Tx, tenant: NonNullable<Express.Request['tenant']>, branchId: string) {
@@ -296,6 +315,18 @@ export async function treatmentChanges(
     changeText(before.deliveredQuantity?.toString()),
     changeText(after.deliveredQuantity?.toString()),
   );
+  push(
+    'quantity_to_consume',
+    'Cantidad a consumir',
+    changeText(before.quantityToConsume?.toString()),
+    changeText(after.quantityToConsume?.toString()),
+  );
+  push(
+    'notice_lead_days',
+    'Días de aviso de reposición',
+    changeText(before.noticeLeadDays?.toString()),
+    changeText(after.noticeLeadDays?.toString()),
+  );
   push('start_date', 'Fecha de inicio', changeDate(before.startDate), changeDate(after.startDate));
   push('end_date', 'Fecha de fin', changeDate(before.endDate), changeDate(after.endDate));
   push(
@@ -382,7 +413,15 @@ treatmentsRouter.get('/', validateQuery(treatmentListQuery), async (req, res) =>
     const paged = query.page !== undefined || query.rows !== undefined;
     const pageRows = query.rows ?? DEFAULT_ROWS;
     const pageNumber = query.page ?? 1;
-    const contains = query.q ? { contains: query.q, mode: 'insensitive' as const } : null;
+    // Accent- and case-insensitive text search: resolve the matching ids first, in this same tx (RLS applies).
+    const textMatch = query.q
+      ? {
+        treatmentIds: await accentInsensitiveIds(tx, 'treatments', ['name'], query.q),
+        patientIds: await accentInsensitiveIds(tx, 'patients', ['full_name'], query.q),
+        medicationIds: await accentInsensitiveIds(tx, 'medications', ['brand_name', 'generic_name', 'active_ingredient'], query.q),
+      }
+      : null;
+    const numeric = query.q ? await numericIdMatches(tx, 'treatments', query.q) : null;
     const where: Prisma.TreatmentWhereInput = {
       AND: [
         {
@@ -391,13 +430,16 @@ treatmentsRouter.get('/', validateQuery(treatmentListQuery), async (req, res) =>
           ...(query.responsible_user_id ? { responsibleUserId: query.responsible_user_id } : {}),
           ...(query.prescription_group_id ? { prescriptionGroupId: query.prescription_group_id } : {}),
           ...(query.status && query.status !== 'all' ? { status: query.status } : {}),
-          ...(contains
+          ...(textMatch
             ? {
-              OR: [
-                { name: contains },
-                { patient: { fullName: contains } },
-                { medication: { OR: [{ brandName: contains }, { genericName: contains }, { activeIngredient: contains }] } },
-              ],
+              OR: numeric?.exact
+                ? [{ id: { in: numeric.ids } }]
+                : [
+                  { id: { in: textMatch.treatmentIds } },
+                  { patientId: { in: textMatch.patientIds } },
+                  { medicationId: { in: textMatch.medicationIds } },
+                  ...(numeric ? [{ id: { in: numeric.ids } }] : []),
+                ],
             }
             : {}),
         },
@@ -472,7 +514,29 @@ treatmentsRouter.get('/', validateQuery(treatmentListQuery), async (req, res) =>
       })
       : [];
     const lastPurchaseByTreatment = new Map(purchaseEntries.map((entry) => [entry.treatmentId, entry.createdAt]));
+    const creationActivities = treatmentIds.length
+      ? await tx.activity.findMany({
+        where: { treatmentId: { in: treatmentIds }, type: 'treatment_created' },
+        select: { treatmentId: true, authorId: true },
+        orderBy: [{ treatmentId: 'asc' }, { occurredAt: 'asc' }],
+        distinct: ['treatmentId'],
+      })
+      : [];
+    const creatorByTreatment = new Map(creationActivities.map((activity) => [activity.treatmentId, activity.authorId]));
     const balanceByTreatment = new Map(balances.map((row) => [row.treatmentId, row._sum.quantityDelta ? Number(row._sum.quantityDelta.toString()) : 0]));
+    // Unidades realmente compradas o entregadas (sin los ajustes del libro), igual que el panel de inventario.
+    const purchaseTypes: ('external_purchase' | 'pharmacy_delivery')[] = ['external_purchase', 'pharmacy_delivery'];
+    const purchasedRows = treatmentIds.length
+      ? await tx.inventoryEntry.groupBy({
+        by: ['treatmentId'],
+        where: {
+          treatmentId: { in: treatmentIds },
+          OR: [{ type: { in: purchaseTypes } }, { type: 'reversal', reversedEntry: { is: { type: { in: purchaseTypes } } } }],
+        },
+        _sum: { quantityDelta: true },
+      })
+      : [];
+    const purchasedByTreatment = new Map(purchasedRows.map((row) => [row.treatmentId, row._sum.quantityDelta ? Number(row._sum.quantityDelta.toString()) : 0]));
     const nextDoseByTreatment = new Map<string, Date>();
     for (const dose of nextDoses) {
       if (!nextDoseByTreatment.has(dose.treatmentId)) nextDoseByTreatment.set(dose.treatmentId, dose.scheduledFor);
@@ -555,6 +619,8 @@ treatmentsRouter.get('/', validateQuery(treatmentListQuery), async (req, res) =>
         }),
         patient_name: patient.fullName,
         last_purchase_at: lastPurchaseByTreatment.get(row.id)?.toISOString() ?? null,
+        inventory_purchased: purchasedByTreatment.get(row.id) ?? null,
+        created_by_user_id: creatorByTreatment.get(row.id) ?? null,
         active_schedule: schedule
           ? {
             frequencyType: schedule.frequencyType,
@@ -592,7 +658,7 @@ export async function createTreatment(tx: Tx, tenant: NonNullable<Express.Reques
       throw new ApiError(404, 'NOT_FOUND', 'Patient not found');
     }
     await assertBranch(tx, tenant, input.branch_id);
-    await assertMedication(tx, input.medication_id);
+    const medicationChoice = await resolveMedicationChoice(tx, input.medication_id, input.presentation, true);
     await assertResponsibleMember(tx, tenant.organizationId, input.responsible_user_id);
     const startDate = dateOnly(input.start_date);
     const endDate = input.end_date ? dateOnly(input.end_date) : null;
@@ -613,8 +679,11 @@ export async function createTreatment(tx: Tx, tenant: NonNullable<Express.Reques
         dosePerIntake: input.dose_per_intake,
         intakesPerDay: input.intakes_per_day,
         quantityPerCycle: input.quantity_per_cycle,
+        ...medicationChoice,
         // La cantidad entregada se registra con la primera entrega, no al crear.
         deliveredQuantity: null,
+        quantityToConsume: input.quantity_to_consume ?? null,
+        noticeLeadDays: input.notice_lead_days ?? null,
         startDate,
         endDate,
         prescriberDoctorId: prescriber.id,
@@ -636,10 +705,11 @@ export async function createTreatment(tx: Tx, tenant: NonNullable<Express.Reques
         branchId: input.branch_id,
         status: 'to_notify',
         stageId: await initialStageId(tx),
+        createdByUserId: tenant.userId,
         expectedOn,
         // Cantidad que se planea entregar: vive en la reposición hasta que se entregue.
         expectedQuantity: input.delivered_quantity ?? input.quantity_per_cycle,
-        suggestedNoticeOn: subtractDays(expectedOn, settings.noticeLeadDays),
+        suggestedNoticeOn: subtractDays(expectedOn, input.notice_lead_days ?? settings.noticeLeadDays),
       } as Prisma.RefillCycleUncheckedCreateInput,
     });
     await tx.activity.create({
@@ -665,7 +735,7 @@ treatmentsRouter.post('/', validateBody(treatmentCreate), async (req, res) => {
   const input = req.body as z.infer<typeof treatmentCreate>;
   const result = await withTenant(tenant.organizationId, async (tx) => {
     const { treatment, cycle, settings } = await createTreatment(tx, tenant, input);
-    return present(treatment, cycle ? { ...cycle, _count: { deliveries: 0 } } : null, settings);
+    return { ...present(treatment, cycle ? { ...cycle, _count: { deliveries: 0 } } : null, settings), cycle_id: cycle?.id ?? null };
   });
   res.status(201).json(result);
 });
@@ -696,8 +766,14 @@ treatmentsRouter.patch('/:id', validateParams(treatmentParams), validateBody(tre
       throw new ApiError(404, 'NOT_FOUND', 'Patient not found');
     }
     if (input.branch_id) await assertBranch(tx, tenant, input.branch_id);
-    if (input.medication_id) await assertMedication(tx, input.medication_id);
+    const medicationChanged = Boolean(input.medication_id) && input.medication_id !== existing.medicationId;
+    const medicationChoice = input.medication_id || input.presentation
+      ? await resolveMedicationChoice(tx, input.medication_id ?? existing.medicationId, input.presentation, medicationChanged)
+      : {};
     if (input.responsible_user_id !== undefined) {
+      if ((input.responsible_user_id ?? null) !== (existing.responsibleUserId ?? null)) {
+        requirePermission(tenant.permissions, 'treatments:change-responsible');
+      }
       await assertResponsibleMember(tx, tenant.organizationId, input.responsible_user_id);
     }
     const startDate = input.start_date ? dateOnly(input.start_date) : existing.startDate;
@@ -721,7 +797,10 @@ treatmentsRouter.patch('/:id', validateParams(treatmentParams), validateBody(tre
         dosePerIntake: input.dose_per_intake,
         intakesPerDay: input.intakes_per_day,
         quantityPerCycle: input.quantity_per_cycle,
+        ...medicationChoice,
         deliveredQuantity: input.delivered_quantity,
+        quantityToConsume: input.quantity_to_consume,
+        noticeLeadDays: input.notice_lead_days,
         startDate: input.start_date ? startDate : undefined,
         endDate: input.end_date === undefined ? undefined : endDate,
         prescriberName: prescriber ? prescriber.name : input.prescriber_name,
@@ -739,9 +818,9 @@ treatmentsRouter.patch('/:id', validateParams(treatmentParams), validateBody(tre
       || input.delivered_quantity !== undefined
       || input.start_date !== undefined;
     if (scheduleChanged && !existing.coverageManuallyAdjusted && existing.coverageEndOn !== null) {
-      const lastDelivery = await tx.delivery.findFirst({
+      const deliveries = await tx.delivery.findMany({
         where: { treatmentId: id },
-        orderBy: [{ deliveredOn: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+        select: { deliveredOn: true, quantity: true },
       });
       // El horario de dosis activo manda sobre los campos legados del tratamiento
       // (el formulario siempre reenvía intakes_per_day=1 aunque el horario real sea otro).
@@ -749,7 +828,7 @@ treatmentsRouter.patch('/:id', validateParams(treatmentParams), validateBody(tre
         dosePerIntake: String(input.dose_per_intake ?? existing.dosePerIntake),
         intakesPerDay: String(input.intakes_per_day ?? existing.intakesPerDay),
       });
-      const coverageEndOn = calculateCoverageEndOn({
+      const coverageEndOn = coverageEndFromDeliveries(deliveries.map((row) => ({ deliveredOn: row.deliveredOn, quantity: row.quantity.toString() })), doseRate.dosePerIntake, doseRate.intakesPerDay) ?? calculateCoverageEndOn({
         startDate,
         quantityPerCycle: Number(
           (input.delivered_quantity === undefined ? existing.deliveredQuantity : input.delivered_quantity)
@@ -758,15 +837,17 @@ treatmentsRouter.patch('/:id', validateParams(treatmentParams), validateBody(tre
         ),
         dosePerIntake: doseRate.dosePerIntake,
         intakesPerDay: doseRate.intakesPerDay,
-        lastDeliveryOn: lastDelivery?.deliveredOn ?? null,
-        lastDeliveryQuantity: lastDelivery?.quantity.toString() ?? null,
       });
       data.coverageEndOn = coverageEndOn;
       await tx.refillCycle.updateMany({
         where: { treatmentId: id, closedAt: null, status: 'to_notify' },
         data: {
           expectedOn: coverageEndOn,
-          suggestedNoticeOn: subtractDays(coverageEndOn, (await settingFor(tx, tenant.organizationId)).noticeLeadDays),
+          suggestedNoticeOn: subtractDays(
+            coverageEndOn,
+            (input.notice_lead_days === undefined ? existing.noticeLeadDays : input.notice_lead_days)
+              ?? (await settingFor(tx, tenant.organizationId)).noticeLeadDays,
+          ),
           version: { increment: 1 },
         },
       });
@@ -794,7 +875,8 @@ treatmentsRouter.patch('/:id', validateParams(treatmentParams), validateBody(tre
       },
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.update', subjectId: id });
-    return presentOne(tx, updated);
+    const resynced = await syncCoverageFromInventory(tx, tenant, id);
+    return presentOne(tx, resynced ?? updated);
   });
   res.json(result);
 });
@@ -1042,9 +1124,183 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
     });
     if (!open) throw new ApiError(409, 'NO_OPEN_CYCLE', 'Treatment has no open refill cycle');
     await assertNotCancelled(tx, open);
+    const fromState = await deriveFollowUpState(tx, open);
+    const delivered = await deliverCore(tx, tenant, treatment, open, input, key);
+    await recordStatusEvent(tx, tenant, { cycleId: open.id, treatmentId: id, fromState, toState: 'entregado_cliente', note: input.notes ?? null, quantity: input.quantity });
+    return delivered;
+  });
+  res.status(result.idempotent_replay ? 200 : 201).json(result);
+});
+
+/** Tomas programadas sin marcar como tomadas, desde la última entrega y hasta `horizonDays` días adelante. */
+async function unmarkedDoses(
+  tx: Tx,
+  tenant: NonNullable<Express.Request['tenant']>,
+  treatment: { id: string; lastDeliveryOn: Date | null; startDate: Date },
+  horizonDays: number,
+) {
+  const schedule = await activeDoseSchedule(tx, treatment.id);
+  if (!schedule) return null;
+  const settings = await settingFor(tx, tenant.organizationId);
+  const now = new Date();
+  const todayLocal = new Date(`${localDateString(now, settings.timezone)}T00:00:00.000Z`);
+  const versions = await tx.doseSchedule.findMany({ where: { treatmentId: treatment.id }, orderBy: [{ effectiveFrom: 'asc' }] });
+  const occurrences = materializeOccurrences(
+    versions.map((version) => ({
+      id: version.id,
+      dosePerIntake: version.dosePerIntake.toString(),
+      times: version.times,
+      frequencyType: version.frequencyType,
+      intervalHours: version.intervalHours,
+      anchorAt: version.anchorAt,
+      weekdays: version.weekdays,
+      monthdays: version.monthdays,
+      effectiveFrom: version.effectiveFrom,
+      effectiveTo: version.effectiveTo,
+    })),
+    consumptionStartDate(treatment, settings.timezone),
+    addDays(todayLocal, horizonDays),
+    settings.timezone,
+  );
+  const taken = new Set(
+    (await tx.doseLog.findMany({ where: { treatmentId: treatment.id, status: 'taken' }, select: { scheduledFor: true } }))
+      .map((log) => log.scheduledFor.toISOString()),
+  );
+  const pending = occurrences.filter((occurrence) => !taken.has(occurrence.scheduledFor.toISOString()));
+  const past = pending.filter((occurrence) => occurrence.scheduledFor.getTime() < now.getTime());
+  const upcoming = pending.filter((occurrence) => occurrence.scheduledFor.getTime() >= now.getTime());
+  return {
+    timezone: settings.timezone,
+    todayLocal,
+    consumed: past.reduce((total, occurrence) => total + occurrence.nominalQuantity, 0),
+    upcoming,
+  };
+}
+
+/**
+ * Pasa al libro el consumo que nadie marcó como tomado, justo antes de una entrega
+ * o compra. Ese consumo solo se calcula desde la última entrega: al registrar la
+ * nueva, la ventana se reinicia y esas unidades dejarían de descontarse del saldo.
+ */
+export async function settleUnloggedConsumption(
+  tx: Tx,
+  tenant: NonNullable<Express.Request['tenant']>,
+  treatment: { id: string; lastDeliveryOn: Date | null; startDate: Date },
+): Promise<number> {
+  const entries = await tx.inventoryEntry.findMany({ where: { treatmentId: treatment.id }, select: { quantityDelta: true } });
+  if (treatment.lastDeliveryOn === null && entries.length === 0) return 0;
+  const doses = await unmarkedDoses(tx, tenant, treatment, 1);
+  if (!doses) return 0;
+  const balance = currentBalance(entries.map((entry) => ({ quantityDelta: entry.quantityDelta.toString() })));
+  const settled = Math.round(Math.min(doses.consumed, Math.max(balance, 0)) * 1000) / 1000;
+  if (settled <= 0) return 0;
+  await tx.inventoryEntry.create({
+    data: {
+      organizationId: tenant.organizationId,
+      treatmentId: treatment.id,
+      type: 'manual_adjustment',
+      quantityDelta: -settled,
+      note: 'Consumo sin registrar hasta la nueva entrega',
+      recordedBy: tenant.userId,
+    } as Prisma.InventoryEntryUncheckedCreateInput,
+  });
+  return settled;
+}
+
+/**
+ * La fecha de última dosis (fin de cobertura) sale de lo que el paciente tiene
+ * disponible: se camina la programación de tomas desde hoy hasta agotar el saldo
+ * real. Si el tratamiento tiene fecha de fin y sobra medicamento, la fecha es la de fin.
+ * Devuelve el tratamiento actualizado, o null si no hubo nada que cambiar.
+ */
+export async function syncCoverageFromInventory(
+  tx: Tx,
+  tenant: NonNullable<Express.Request['tenant']>,
+  treatmentId: string,
+) {
+  const treatment = await tx.treatment.findFirst({ where: { id: treatmentId, organizationId: tenant.organizationId } });
+  if (!treatment || treatment.status !== 'active') return null;
+  const entries = await tx.inventoryEntry.findMany({ where: { treatmentId }, select: { quantityDelta: true } });
+  if (entries.length === 0) return null;
+  const balance = currentBalance(entries.map((entry) => ({ quantityDelta: entry.quantityDelta.toString() })));
+  const endDate = treatment.endDate ? toDateOnly(treatment.endDate) : null;
+  const settings = await settingFor(tx, tenant.organizationId);
+  const todayLocal = new Date(`${localDateString(new Date(), settings.timezone)}T00:00:00.000Z`);
+  const horizonDays = endDate ? Math.max(1, Math.round((endDate.getTime() - todayLocal.getTime()) / 86_400_000) + 1) : 800;
+  const doses = await unmarkedDoses(tx, tenant, treatment, horizonDays);
+  let lastDose: Date;
+  if (doses) {
+    const balanceReal = realBalance(balance, doses.consumed);
+    const perDay = new Map<string, number>();
+    for (const occurrence of doses.upcoming) {
+      const key = localDateString(occurrence.scheduledFor, doses.timezone);
+      perDay.set(key, (perDay.get(key) ?? 0) + occurrence.nominalQuantity);
+    }
+    let found: Date | null = null;
+    if (balanceReal <= 0) found = todayLocal;
+    else {
+      let remaining = balanceReal;
+      for (const day of [...perDay.keys()].sort()) {
+        remaining -= perDay.get(day)!;
+        if (remaining <= 0) {
+          found = new Date(`${day}T00:00:00.000Z`);
+          break;
+        }
+      }
+    }
+    lastDose = found ?? endDate ?? addDays(todayLocal, horizonDays);
+  } else {
+    const left = Math.max(balance, 0);
+    lastDose = left <= 0
+      ? todayLocal
+      : addDays(todayLocal, lastDoseOffsetDays(left, treatment.dosePerIntake.toString(), treatment.intakesPerDay.toString()));
+  }
+  if (endDate && lastDose.getTime() > endDate.getTime()) lastDose = endDate;
+  if (
+    treatment.coverageEndOn !== null &&
+    toDateOnly(treatment.coverageEndOn).getTime() === lastDose.getTime() &&
+    !treatment.coverageManuallyAdjusted
+  ) return null;
+  const updated = await tx.treatment.update({
+    where: { organizationId_id: { organizationId: tenant.organizationId, id: treatmentId } },
+    data: { coverageEndOn: lastDose, coverageManuallyAdjusted: false, coverageAdjustReason: null },
+  });
+  const openCycles = await tx.refillCycle.findMany({ where: { treatmentId, closedAt: null }, select: { id: true } });
+  for (const cycle of openCycles) {
+    await tx.refillCycle.update({
+      where: { organizationId_id: { organizationId: tenant.organizationId, id: cycle.id } },
+      data: {
+        expectedOn: lastDose,
+        suggestedNoticeOn: subtractDays(lastDose, treatment.noticeLeadDays ?? settings.noticeLeadDays),
+        version: { increment: 1 },
+      },
+    });
+  }
+  return updated;
+}
+
+/** Registra la entrega y cierra la reposición `open`. Lo usan `/deliver` y el seguimiento al pasar a Entregado. */
+export async function deliverCore(
+  tx: Tx,
+  tenant: NonNullable<Express.Request['tenant']>,
+  treatment: NonNullable<Awaited<ReturnType<typeof findTreatment>>>,
+  open: Prisma.RefillCycleGetPayload<object>,
+  input: z.infer<typeof deliveryInput>,
+  key: string | null,
+) {
+    const id = treatment.id;
     const deliveredOn = dateOnly(input.delivered_on);
+    await settleUnloggedConsumption(tx, tenant, treatment);
     // Un cambio de dosis pedido desde la reposición se aplica recién ahora, al entregarla.
     await applyPendingDoseSchedule(tx, tenant, treatment, open, deliveredOn);
+    let deliveryBranchId = treatment.branchId;
+    if (input.branch_id && input.branch_id !== treatment.branchId) {
+      const allowed = await accessibleBranchIds(tx, tenant);
+      if (allowed !== null && !allowed.includes(input.branch_id)) throw new ApiError(403, 'FORBIDDEN', 'No tienes acceso a esa sucursal.');
+      const branch = await tx.branch.findFirst({ where: { id: input.branch_id, organizationId: tenant.organizationId }, select: { id: true } });
+      if (!branch) throw new ApiError(404, 'NOT_FOUND', 'Sucursal no encontrada.');
+      deliveryBranchId = branch.id;
+    }
     const doseRate = await effectiveDoseRate(tx, id, treatment);
     const coverageEndOn = calculateCoverageEndOn({
       startDate: treatment.startDate,
@@ -1053,6 +1309,7 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
       intakesPerDay: doseRate.intakesPerDay,
       lastDeliveryOn: deliveredOn,
       lastDeliveryQuantity: input.quantity,
+      previousCoverageEndOn: treatment.coverageEndOn,
       coverageManuallyAdjusted: false,
     });
     const delivery = await tx.delivery.create({
@@ -1060,7 +1317,7 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
         organizationId: tenant.organizationId,
         treatmentId: id,
         cycleId: open.id,
-        branchId: treatment.branchId,
+        branchId: deliveryBranchId,
         quantity: input.quantity,
         deliveredOn,
         deliveredBy: tenant.userId,
@@ -1088,7 +1345,7 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
       // Any cycle change bumps version so stale board clients get a 409.
       data: { status: 'delivered', closedAt: new Date(), version: { increment: 1 } },
     });
-    const updated = await tx.treatment.update({
+    let updated = await tx.treatment.update({
       where: { organizationId_id: { organizationId: tenant.organizationId, id } },
       data: {
         lastDeliveryOn: deliveredOn,
@@ -1098,11 +1355,13 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
         coverageAdjustReason: null,
       },
     });
+    updated = (await syncCoverageFromInventory(tx, tenant, id)) ?? updated;
+    const coverageEnd = updated.coverageEndOn ?? coverageEndOn;
     const settings = await settingFor(tx, tenant.organizationId);
     // The treatment's own end date already falls on or before the next refill would be
     // due: nothing left to replenish, so no new cycle is opened (it would be a "Por
     // avisar" card for a reposición that will never happen).
-    const treatmentEnds = updated.endDate !== null && updated.endDate.getTime() <= coverageEndOn.getTime();
+    const treatmentEnds = updated.endDate !== null && updated.endDate.getTime() <= coverageEnd.getTime();
     const nextCycle = treatmentEnds || !input.open_next_cycle ? null : await tx.refillCycle.create({
       data: {
         organizationId: tenant.organizationId,
@@ -1110,9 +1369,10 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
         branchId: treatment.branchId,
         status: 'to_notify',
         stageId: await initialStageId(tx),
-        expectedOn: coverageEndOn,
+        createdByUserId: tenant.userId,
+        expectedOn: coverageEnd,
         expectedQuantity: treatment.quantityPerCycle,
-        suggestedNoticeOn: subtractDays(coverageEndOn, settings.noticeLeadDays),
+        suggestedNoticeOn: subtractDays(coverageEnd, treatment.noticeLeadDays ?? settings.noticeLeadDays),
       } as Prisma.RefillCycleUncheckedCreateInput,
     });
     await tx.activity.create({
@@ -1141,9 +1401,7 @@ treatmentsRouter.post('/:id/deliver', validateParams(treatmentParams), validateB
       next_cycle: nextCycle,
       idempotent_replay: false,
     };
-  });
-  res.status(result.idempotent_replay ? 200 : 201).json(result);
-});
+}
 
 treatmentsRouter.get('/:id/notice-preview', validateParams(treatmentParams), validateQuery(noticePreviewQuery), async (req, res) => {
   const tenant = req.tenant!;
@@ -1240,6 +1498,9 @@ treatmentsRouter.post('/:id/notice-logged', validateParams(treatmentParams), val
         authorId: tenant.userId,
       },
     });
+    if (openCycle && movedCycle && openCycle.status === 'to_notify' && advance !== false) {
+      await recordStatusEvent(tx, tenant, { cycleId: openCycle.id, treatmentId: id, fromState: 'creado', toState: 'avisado', channel, contactName: contactName ?? null, note: note ?? null });
+    }
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.notice_logged', subjectId: id });
     return created;
   });
@@ -1324,7 +1585,7 @@ async function assertNotRetroactive(tx: Tx, organizationId: string, scheduledFor
  * se renueve. La receta sigue siendo válida durante todo su propio día de
  * vencimiento (se compara contra el calendario local de la organización).
  */
-async function assertPrescriptionValid(tx: Tx, organizationId: string, treatment: { prescriptionExpiresOn: Date | string | null }) {
+export async function assertPrescriptionValid(tx: Tx, organizationId: string, treatment: { prescriptionExpiresOn: Date | string | null }) {
   if (!treatment.prescriptionExpiresOn) return;
   const settings = await settingFor(tx, organizationId);
   const today = new Date(`${localDateString(new Date(), settings.timezone)}T00:00:00.000Z`);
@@ -1402,23 +1663,22 @@ export async function applyDoseScheduleVersion(
     // se recalculan de inmediato, igual que cuando llega una entrega.
     let coverageEndOn: Date | null = null;
     if (!treatment.coverageManuallyAdjusted && treatment.coverageEndOn !== null) {
-      const lastDelivery = await tx.delivery.findFirst({
+      const deliveries = await tx.delivery.findMany({
         where: { treatmentId: id },
-        orderBy: [{ deliveredOn: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+        select: { deliveredOn: true, quantity: true },
       });
-      coverageEndOn = calculateCoverageEndOn({
+      const newIntakesPerDay = equivalentIntakesPerDay({
+        frequencyType: input.frequency_type,
+        times: input.times,
+        intervalHours: input.interval_hours ?? null,
+        weekdays: input.weekdays,
+        monthdays: input.monthdays,
+      }).toString();
+      coverageEndOn = coverageEndFromDeliveries(deliveries.map((row) => ({ deliveredOn: row.deliveredOn, quantity: row.quantity.toString() })), input.dose_per_intake.toString(), newIntakesPerDay) ?? calculateCoverageEndOn({
         startDate: treatment.startDate,
         quantityPerCycle: Number(treatment.deliveredQuantity ?? treatment.quantityPerCycle),
         dosePerIntake: input.dose_per_intake.toString(),
-        intakesPerDay: equivalentIntakesPerDay({
-          frequencyType: input.frequency_type,
-          times: input.times,
-          intervalHours: input.interval_hours ?? null,
-          weekdays: input.weekdays,
-          monthdays: input.monthdays,
-        }).toString(),
-        lastDeliveryOn: lastDelivery?.deliveredOn ?? null,
-        lastDeliveryQuantity: lastDelivery?.quantity.toString() ?? null,
+        intakesPerDay: newIntakesPerDay,
       });
       await tx.treatment.update({
         where: { organizationId_id: { organizationId: tenant.organizationId, id } },
@@ -1429,7 +1689,7 @@ export async function applyDoseScheduleVersion(
         where: { treatmentId: id, closedAt: null, status: 'to_notify' },
         data: {
           expectedOn: coverageEndOn,
-          suggestedNoticeOn: subtractDays(coverageEndOn, settings.noticeLeadDays),
+          suggestedNoticeOn: subtractDays(coverageEndOn, treatment.noticeLeadDays ?? settings.noticeLeadDays),
           version: { increment: 1 },
         },
       });
@@ -1526,7 +1786,9 @@ treatmentsRouter.post('/:id/dose-schedules', validateParams(treatmentParams), au
     const treatment = await findTreatment(tx, tenant, id);
     if (!treatment) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found');
     const documentPath = file ? authorizationDocumentRelativePath(tenant.organizationId, file.filename) : null;
-    return applyDoseScheduleVersion(tx, tenant, treatment, input, { documentPath });
+    const created = await applyDoseScheduleVersion(tx, tenant, treatment, input, { documentPath });
+    await syncCoverageFromInventory(tx, tenant, id);
+    return created;
   });
   res.status(201).json(result);
 });
@@ -1616,6 +1878,7 @@ treatmentsRouter.post('/:id/doses/:doseLogId/take', validateParams(doseLogParams
       data: { organizationId: tenant.organizationId, patientId: treatment.patientId, treatmentId: id, type: 'dose_taken', body: '', metadata: { dose_log_id: doseLogId, quantity }, authorId: tenant.userId },
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.dose.take', subjectId: doseLogId });
+    await syncCoverageFromInventory(tx, tenant, id);
     return updated;
   });
   res.json(result);
@@ -1726,6 +1989,7 @@ treatmentsRouter.post('/:id/doses/:doseLogId/correct', validateParams(doseLogPar
       data: { organizationId: tenant.organizationId, patientId: treatment.patientId, treatmentId: id, type: 'dose_corrected', body: input.correction_note, metadata: { dose_log_id: doseLogId, reversal_entry_id: reversalEntryId }, authorId: tenant.userId },
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.dose.correct', subjectId: doseLogId });
+    await syncCoverageFromInventory(tx, tenant, id);
     return updated;
   });
   res.json(result);
@@ -1738,8 +2002,19 @@ treatmentsRouter.get('/:id/inventory', validateParams(treatmentParams), async (r
   const result = await withTenant(tenant.organizationId, async (tx) => {
     const treatment = await findTreatment(tx, tenant, id);
     if (!treatment) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found');
-    const entries = await tx.inventoryEntry.findMany({ where: { treatmentId: id }, select: { quantityDelta: true } });
+    const entries = await tx.inventoryEntry.findMany({
+      where: { treatmentId: id },
+      select: { quantityDelta: true, type: true, reversedEntry: { select: { type: true } } },
+    });
     const balance = currentBalance(entries.map((entry) => ({ quantityDelta: entry.quantityDelta.toString() })));
+    // Unidades realmente compradas o entregadas: el saldo del libro ya descuenta
+    // los ajustes (p. ej. lo que al cliente ya no le quedaba al registrarlo), así
+    // que no sirve como "compradas".
+    const purchaseTypes = new Set<string>(['external_purchase', 'pharmacy_delivery']);
+    const purchased = entries.reduce((total, entry) => {
+      const isPurchase = purchaseTypes.has(entry.type) || (entry.type === 'reversal' && entry.reversedEntry !== null && purchaseTypes.has(entry.reversedEntry.type));
+      return isPurchase ? total + Number(entry.quantityDelta) : total;
+    }, 0);
     const takenLogs = await tx.doseLog.findMany({
       where: { treatmentId: id, status: 'taken' },
       select: { scheduledFor: true, nominalQuantity: true, actualQuantity: true },
@@ -1832,6 +2107,7 @@ treatmentsRouter.get('/:id/inventory', validateParams(treatmentParams), async (r
     return {
       balance,
       balance_real: balanceReal,
+      purchased,
       consumed_unlogged: consumedUnlogged,
       rate_per_day: ratePerDay,
       rate_source: source,
@@ -1866,6 +2142,37 @@ treatmentsRouter.get('/:id/inventory/entries', validateParams(treatmentParams), 
   res.json(result);
 });
 
+/** Dónde se compró la última vez: sucursal de la entrega propia o lugar de la compra externa. */
+treatmentsRouter.get('/:id/last-purchase', validateParams(treatmentParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'treatments:read');
+  const { id } = res.locals.validatedParams as z.infer<typeof treatmentParams>;
+  const result = await withTenant(tenant.organizationId, async (tx) => {
+    const treatment = await findTreatment(tx, tenant, id);
+    if (!treatment) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found');
+    const [delivery, external] = await Promise.all([
+      tx.delivery.findFirst({
+        where: { treatmentId: id },
+        orderBy: [{ deliveredOn: 'desc' }, { createdAt: 'desc' }],
+        include: { branch: { select: { name: true } } },
+      }),
+      tx.externalPurchase.findFirst({
+        where: { treatmentId: id },
+        orderBy: [{ purchasedOn: 'desc' }, { createdAt: 'desc' }],
+      }),
+    ]);
+    const useExternal = external && (!delivery || external.purchasedOn.getTime() > delivery.deliveredOn.getTime());
+    if (useExternal) {
+      return { origin: 'external' as const, place: external.place, purchased_on: changeDate(external.purchasedOn), quantity: Number(external.quantity) };
+    }
+    if (delivery) {
+      return { origin: 'ours' as const, place: delivery.branch.name, purchased_on: changeDate(delivery.deliveredOn), quantity: Number(delivery.quantity) };
+    }
+    return { origin: null, place: null, purchased_on: null, quantity: null };
+  });
+  res.json(result);
+});
+
 treatmentsRouter.post('/:id/external-purchases', validateParams(treatmentParams), validateBody(externalPurchaseInput), async (req, res) => {
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'inventory:purchase');
@@ -1891,6 +2198,7 @@ treatmentsRouter.post('/:id/external-purchases', validateParams(treatmentParams)
       data: { organizationId: tenant.organizationId, patientId: treatment.patientId, treatmentId: id, type: 'external_purchase_recorded', body: input.notes ?? '', metadata: { external_purchase_id: purchase.id, quantity: input.quantity, presentation: input.presentation ?? null }, authorId: tenant.userId },
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.external_purchase.create', subjectId: purchase.id });
+    await syncCoverageFromInventory(tx, tenant, id);
     return { purchase, inventory_entry: entry };
   });
   res.status(201).json(result);
@@ -1911,6 +2219,7 @@ treatmentsRouter.post('/:id/inventory/adjust', validateParams(treatmentParams), 
       data: { organizationId: tenant.organizationId, patientId: treatment.patientId, treatmentId: id, type: 'inventory_adjusted', body: input.note, metadata: { quantity_delta: input.quantity_delta }, authorId: tenant.userId },
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.inventory.adjust', subjectId: entry.id });
+    await syncCoverageFromInventory(tx, tenant, id);
     return entry;
   });
   res.status(201).json(result);

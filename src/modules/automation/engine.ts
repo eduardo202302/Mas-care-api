@@ -60,20 +60,7 @@ export async function runRule(
   if (key === 'cycle_delivered') {
     if (!treatment) return { outcome: 'treatment_missing' };
     await createTask('other', `Entregado: ${medicationName} a ${patient.fullName}`);
-    const open = await tx.refillCycle.findFirst({ where: { treatmentId: treatment.id, closedAt: null } });
-    let nextCycleId = open?.id ?? null;
-    if (!open && treatment.coverageEndOn) {
-      const next = await tx.refillCycle.create({
-        data: {
-          organizationId, treatmentId: treatment.id, branchId: treatment.branchId, status: 'to_notify', stageId: await initialStageId(tx),
-          expectedOn: treatment.coverageEndOn, expectedQuantity: treatment.quantityPerCycle,
-          suggestedNoticeOn: addDays(treatment.coverageEndOn, -settings.noticeLeadDays),
-        } as Prisma.RefillCycleUncheckedCreateInput,
-      });
-      nextCycleId = next.id;
-    }
-    detail = { next_cycle_id: nextCycleId };
-    summary = 'Equipo avisado y siguiente ciclo verificado';
+    summary = 'Equipo avisado';
   } else if (key === 'treatment_created') {
     const followUp = reminderTaskFor(patient.reminderConsent, patient.fullName, `seguimiento de ${medicationName}`);
     await createTask(followUp.type, followUp.title, addDays(new Date(), num(params.followUpDays, 7)));

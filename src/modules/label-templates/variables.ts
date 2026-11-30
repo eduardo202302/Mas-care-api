@@ -144,6 +144,10 @@ export async function resolveLabelValues(
       : 'Indefinido';
   }
 
+  const medicationLabel = medication
+    ? medication.brandName ?? medication.genericName ?? medication.activeIngredient ?? medication.presentation
+    : '';
+
   return {
     farmacia_nombre: branch?.name ?? organization?.name ?? '',
     farmacia_telefono: branch?.phone ?? '',
@@ -152,10 +156,8 @@ export async function resolveLabelValues(
     paciente_documento: patient.documentId ?? '',
     paciente_edad: age,
     paciente_telefono: patient.phone ?? '',
-    tratamiento_nombre: treatment?.name ?? '',
-    medicamento_nombre: medication
-      ? medication.brandName ?? medication.genericName ?? medication.activeIngredient ?? medication.presentation
-      : '',
+    tratamiento_nombre: medicationLabel,
+    medicamento_nombre: medicationLabel,
     medicamento_presentacion: medication?.presentation ?? '',
     dosis: doseAmount && unit ? `${doseAmount} ${unit}` : doseAmount,
     programacion_dosis: schedule

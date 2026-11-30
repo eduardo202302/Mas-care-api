@@ -16,7 +16,7 @@ const PASSWORD = 'ik2020';
 const ORGANIZATION = 'master';
 const BRANCH = 'master';
 
-/** Adds any menu entry the migrations did not create; existing entries (and their labels) are left alone. */
+/** Deja en el menú solo las pantallas de `menuSeeds`: borra el resto (y sus permisos de rol), crea las que falten y reubica las existentes. */
 async function seedMenu() {
   const toRow = (seed: (typeof menuSeeds)[number]) => ({
     id: menuItemId(seed.key),
@@ -29,9 +29,16 @@ async function seedMenu() {
     parentId: seed.parentKey ? menuItemId(seed.parentKey) : null,
     isActive: true,
   });
+  const keys = menuSeeds.map((seed) => seed.key);
+  // Los hijos se borran antes que sus grupos (el padre está en onDelete: Restrict).
+  await prisma.menuItem.deleteMany({ where: { key: { notIn: keys }, parentId: { not: null } } });
+  await prisma.menuItem.deleteMany({ where: { key: { notIn: keys } } });
   // Groups first so children can point at them.
   await prisma.menuItem.createMany({ data: menuSeeds.filter((seed) => !seed.parentKey).map(toRow), skipDuplicates: true });
   await prisma.menuItem.createMany({ data: menuSeeds.filter((seed) => seed.parentKey).map(toRow), skipDuplicates: true });
+  for (const seed of menuSeeds) {
+    await prisma.menuItem.update({ where: { id: menuItemId(seed.key) }, data: { parentId: seed.parentKey ? menuItemId(seed.parentKey) : null, order: seed.order } });
+  }
   return prisma.menuItem.count({ where: { isActive: true } });
 }
 

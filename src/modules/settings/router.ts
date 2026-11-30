@@ -43,6 +43,13 @@ settingsRouter.get('/', async (req, res) => {
   res.json(serialize(settings));
 });
 
+settingsRouter.get('/notice-lead-days', async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'treatments:write');
+  const settings = await withTenant(tenant.organizationId, (tx) => findOrCreateSetting(tx, tenant.organizationId));
+  res.json({ notice_lead_days: settings.noticeLeadDays });
+});
+
 settingsRouter.patch('/', validateBody(settingsPatch), async (req, res) => {
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'settings:write');
@@ -58,6 +65,7 @@ settingsRouter.patch('/', validateBody(settingsPatch), async (req, res) => {
       ...(input.due_soon_days !== undefined ? { dueSoonDays: input.due_soon_days } : {}),
       ...(input.upcoming_days !== undefined ? { upcomingDays: input.upcoming_days } : {}),
       ...(input.prescription_warning_days !== undefined ? { prescriptionWarningDays: input.prescription_warning_days } : {}),
+      ...(input.notice_lead_days !== undefined ? { noticeLeadDays: input.notice_lead_days } : {}),
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'settings.update', subjectId: updated.id });
     return updated;

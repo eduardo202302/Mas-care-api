@@ -7,6 +7,7 @@ import { ApiError } from '../../infra/errors.js';
 import { findAccessiblePatient, canAccessBranch, patientWhere } from '../../infra/patient-access.js';
 import { paginate, resolvePaging } from '../../infra/pagination.js';
 import { withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds, idIn, numericIdMatches } from '../../lib/search.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../infra/validate.js';
 import { randomBytes } from 'node:crypto';
@@ -150,16 +151,18 @@ patientsRouter.get('/', validateQuery(patientListQuery), async (req, res) => {
   requirePermission(tenant.permissions, 'patients:read');
   const query = res.locals.validatedQuery as z.infer<typeof patientListQuery>;
   const result = await withTenant(tenant.organizationId, async (tx) => {
+    const textIds = query.q ? await accentInsensitiveIds(tx, 'patients', ['full_name', 'document_id'], query.q) : [];
+    const numeric = query.q ? await numericIdMatches(tx, 'patients', query.q) : null;
     const filters: Prisma.PatientWhereInput = {
       ...(query.archived === 'all' ? {} : { archivedAt: query.archived === 'true' ? { not: null } : null }),
       ...(query.branchId ? { primaryBranchId: query.branchId } : {}),
       ...(query.responsibleUserId ? { responsibleUserId: query.responsibleUserId } : {}),
       ...dateFilters(query),
-      ...(query.q ? { OR: [
-        { fullName: { contains: query.q, mode: 'insensitive' } },
-        { documentId: { contains: query.q, mode: 'insensitive' } },
+      ...(query.q ? (numeric?.exact ? idIn(numeric.ids) : { OR: [
+        idIn(textIds),
         { phone: { contains: query.q } },
-      ] } : {}),
+        ...(numeric ? [idIn(numeric.ids)] : []),
+      ] }) : {}),
     };
     const custom = await customFilter(tx, 'patient', query.cp_key, query.cp_value);
     const where = await patientWhere(tx, tenant, custom ? { AND: [filters, { customValues: custom }] } : filters);

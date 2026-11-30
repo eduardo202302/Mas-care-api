@@ -27,8 +27,8 @@ branchesRouter.get('/', validateQuery(branchListQuery), async (req, res, next) =
   try { const t = req.tenant!;
     const query = res.locals.validatedQuery as z.infer<typeof branchListQuery>;
     // Quien puede ver los usuarios (misma regla que /users) ve todas las sucursales de la compañía al pedir scope=organization.
-    const canSeeAll = query.scope === 'organization' && (puede(t.permissions, 'branches:read') || puede(t.permissions, 'patients:read'));
-    if (!canSeeAll && !puede(t.permissions, 'branches:read')) throw new ApiError(403, 'FORBIDDEN', 'Permission denied');
+    const canSeeAll = query.scope === 'organization' && (puede(t.permissions, 'branches:read') || puede(t.permissions, 'patients:read') || puede(t.permissions, 'users:write'));
+    // Sin 'scope=organization' cualquier miembro ve las sucursales que tiene asignadas (las mismas que devuelve /me), para poder filtrar por ellas.
     const branches = await withTenant(t.organizationId, async (tx) => tx.branch.findMany({ where: { organizationId: t.organizationId, ...(canSeeAll ? {} : await branchScope(tx, t)), ...(query.archived === 'all' ? {} : { archivedAt: query.archived === 'true' ? { not: null } : null }) }, orderBy: { name: 'asc' } })); res.json(sliceIfPaged(branches, query));
   } catch (e) { next(e); }
 });

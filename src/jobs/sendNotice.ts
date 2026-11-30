@@ -124,7 +124,7 @@ async function recheck(tx: Tx, ctx: { organizationId: string; outboxId: string; 
 
   const [notices, activities] = await Promise.all([
     tx.notice.findMany({ where: { cycleId: cycle.id }, orderBy: { sentAt: 'desc' }, select: { cycleId: true, sentAt: true, mode: true, status: true } }),
-    tx.activity.findMany({ where: { cycleId: cycle.id, type: { in: ['notice', 'call'] } }, orderBy: { occurredAt: 'desc' }, select: { cycleId: true, occurredAt: true, metadata: true } }),
+    tx.activity.findMany({ where: { cycleId: cycle.id, type: { in: ['notice', 'call', 'cycle_moved'] } }, orderBy: { occurredAt: 'desc' }, select: { cycleId: true, occurredAt: true, metadata: true } }),
   ]);
   if (notices.some((notice) => notice.status === 'replied')) return cancel('patient_replied');
   const decision = decideNextAction(

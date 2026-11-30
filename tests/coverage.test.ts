@@ -3,6 +3,8 @@ import {
   CoverageInputError,
   addDays,
   calculateCoverageEndOn,
+  coverageEndFromDeliveries,
+  coverageReachesEndDate,
   daysBetween,
   daysRemaining,
   deriveCoverage,
@@ -217,5 +219,57 @@ describe('prescription blocks deliveries once it expired', () => {
   it('accepts the string form the API stores', () => {
     expect(isPrescriptionExpired({ prescriptionExpiresOn: '2026-11-01' }, day('2026-11-13'))).toBe(true);
     expect(isPrescriptionExpired({ prescriptionExpiresOn: '2026-12-01T00:00:00.000Z' }, day('2026-11-13'))).toBe(false);
+  });
+});
+
+describe('early refill carry-over', () => {
+  const base = { startDate: day('2026-01-01'), quantityPerCycle: 30, dosePerIntake: 1, intakesPerDay: 1 };
+
+  it('adds the new supply after the remaining coverage', () => {
+    const end = calculateCoverageEndOn({
+      ...base,
+      lastDeliveryOn: day('2026-01-20'),
+      lastDeliveryQuantity: 30,
+      previousCoverageEndOn: day('2026-01-25'),
+    });
+    expect(end.toISOString().slice(0, 10)).toBe('2026-02-24');
+  });
+
+  it('starts on the delivery day when the previous coverage already ended', () => {
+    const end = calculateCoverageEndOn({
+      ...base,
+      lastDeliveryOn: day('2026-01-20'),
+      lastDeliveryQuantity: 30,
+      previousCoverageEndOn: day('2026-01-10'),
+    });
+    expect(end.toISOString().slice(0, 10)).toBe('2026-02-18');
+  });
+
+  it('chains several deliveries oldest first', () => {
+    const end = coverageEndFromDeliveries(
+      [
+        { deliveredOn: day('2026-01-20'), quantity: 30 },
+        { deliveredOn: day('2026-01-01'), quantity: 30 },
+      ],
+      1,
+      1,
+    );
+    expect(end?.toISOString().slice(0, 10)).toBe('2026-03-01');
+  });
+});
+
+describe('coverageReachesEndDate', () => {
+  it('is false without an end date or without coverage', () => {
+    expect(coverageReachesEndDate(null, day('2026-02-01'))).toBe(false);
+    expect(coverageReachesEndDate(day('2026-03-01'), null)).toBe(false);
+  });
+
+  it('is false while coverage ends before the end date', () => {
+    expect(coverageReachesEndDate(day('2026-03-01'), day('2026-02-28'))).toBe(false);
+  });
+
+  it('is true when coverage reaches or passes the end date', () => {
+    expect(coverageReachesEndDate(day('2026-03-01'), day('2026-03-01'))).toBe(true);
+    expect(coverageReachesEndDate(day('2026-03-01'), day('2026-03-10'))).toBe(true);
   });
 });

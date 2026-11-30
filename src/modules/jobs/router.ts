@@ -13,7 +13,7 @@ const SCHEDULED = Object.values(JOBS).filter((name) => name !== JOBS.recalcState
 // A job that should run every N minutes is "late" after 3 periods.
 const EXPECTED_MINUTES: Record<string, number> = {
   [JOBS.planNotices]: 15, [JOBS.processNoResponse]: 15, [JOBS.processInbound]: 1,
-  [JOBS.scheduledRules]: 60, [JOBS.reviewPrescriptions]: 1440, [JOBS.cleanOutbox]: 10080,
+  [JOBS.scheduledRules]: 60, [JOBS.createDueCycles]: 60, [JOBS.reviewPrescriptions]: 1440, [JOBS.cleanOutbox]: 10080,
 };
 
 jobsRouter.get('/', async (req, res, next) => {

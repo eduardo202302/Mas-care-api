@@ -7,6 +7,7 @@ import { accessibleBranchIds } from '../../infra/branch-scope.js';
 import { ApiError } from '../../infra/errors.js';
 import { patientWhere } from '../../infra/patient-access.js';
 import { withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds, idIn } from '../../lib/search.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams } from '../../infra/validate.js';
 import { exportInput, exportParams, type ExportEntity } from '../../schemas/export.js';
@@ -156,26 +157,23 @@ const csvCell = (value: Cell) => {
 async function loadRows(entity: ExportEntity, tenant: NonNullable<Express.Request['tenant']>, input: z.infer<typeof exportInput>, tx: Prisma.TransactionClient): Promise<unknown[]> {
   const take = MAX_EXPORT_ROWS + 1;
   if (entity === 'medications') {
+    const textIds = input.q ? await accentInsensitiveIds(tx, 'medications', ['brand_name', 'generic_name', 'presentation'], input.q) : [];
     return tx.medication.findMany({
       where: {
         ...(input.archived === 'all' ? {} : { archivedAt: input.archived === 'true' ? { not: null } : null }),
-        ...(input.q ? { OR: [
-          { brandName: { contains: input.q, mode: 'insensitive' } },
-          { genericName: { contains: input.q, mode: 'insensitive' } },
-          { presentation: { contains: input.q, mode: 'insensitive' } },
-        ] } : {}),
+        ...(input.q ? idIn(textIds) : {}),
       },
       orderBy: [{ genericName: 'asc' }, { id: 'asc' }],
       take,
     });
   }
   if (entity === 'patients') {
+    const textIds = input.q ? await accentInsensitiveIds(tx, 'patients', ['full_name', 'document_id'], input.q) : [];
     const where = await patientWhere(tx, tenant, {
       ...(input.archived === 'all' ? {} : { archivedAt: input.archived === 'true' ? { not: null } : null }),
       ...(input.branchId ? { primaryBranchId: input.branchId } : {}),
       ...(input.q ? { OR: [
-        { fullName: { contains: input.q, mode: 'insensitive' } },
-        { documentId: { contains: input.q, mode: 'insensitive' } },
+        idIn(textIds),
         { phone: { contains: input.q } },
       ] } : {}),
     });
@@ -189,20 +187,23 @@ async function loadRows(entity: ExportEntity, tenant: NonNullable<Express.Reques
   const scope = await accessibleBranchIds(tx, tenant);
   if (entity === 'treatments') {
     const treatmentStatus = input.status === 'active' || input.status === 'paused' || input.status === 'finished' ? input.status : undefined;
+    const textMatch = input.q
+      ? {
+        treatmentIds: await accentInsensitiveIds(tx, 'treatments', ['name'], input.q),
+        patientIds: await accentInsensitiveIds(tx, 'patients', ['full_name'], input.q),
+        medicationIds: await accentInsensitiveIds(tx, 'medications', ['brand_name', 'generic_name', 'active_ingredient'], input.q),
+      }
+      : null;
     return tx.treatment.findMany({
       where: {
         AND: [
           scope === null ? {} : { branchId: { in: scope } },
           input.branchId ? { branchId: input.branchId } : {},
           treatmentStatus ? { status: treatmentStatus } : {},
-          input.q ? { OR: [
-            { name: { contains: input.q, mode: 'insensitive' } },
-            { patient: { fullName: { contains: input.q, mode: 'insensitive' } } },
-            { medication: { OR: [
-              { brandName: { contains: input.q, mode: 'insensitive' } },
-              { genericName: { contains: input.q, mode: 'insensitive' } },
-              { activeIngredient: { contains: input.q, mode: 'insensitive' } },
-            ] } },
+          textMatch ? { OR: [
+            { id: { in: textMatch.treatmentIds } },
+            { patientId: { in: textMatch.patientIds } },
+            { medicationId: { in: textMatch.medicationIds } },
           ] } : {},
         ],
       },

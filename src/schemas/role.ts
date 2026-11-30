@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { extraPermissions } from '../domain/permissions.js';
 
 export const roleGrantInput = z.object({
   menuItemId: z.string().min(1),
@@ -17,12 +18,15 @@ const roleFields = {
   items: z.array(roleGrantInput).min(1, 'Selecciona al menos una pantalla.').max(200),
 };
 
+const extraPermissionsField = z.array(z.enum(extraPermissions)).max(extraPermissions.length);
+
 export const roleCreate = z.object({
   name: roleFields.name,
   description: roleFields.description.optional(),
   allBranches: roleFields.allBranches.optional(),
   isActive: roleFields.isActive.optional(),
   items: roleFields.items,
+  extraPermissions: extraPermissionsField.optional(),
 }).strict();
 
 export const rolePatch = z.object({
@@ -31,6 +35,7 @@ export const rolePatch = z.object({
   allBranches: roleFields.allBranches,
   isActive: roleFields.isActive,
   items: roleFields.items,
+  extraPermissions: extraPermissionsField,
 }).partial().strict().refine((value) => Object.keys(value).length > 0, 'Proporciona al menos un campo para actualizar');
 
 export const roleParams = z.object({ id: z.string().min(1) });

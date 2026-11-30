@@ -13,7 +13,7 @@ export type AutomationRuleKey = (typeof automationRuleKeys)[number];
 export const automationRuleCatalog: Record<AutomationRuleKey, { label: string; description: string; defaults: Record<string, number> }> = {
   cycle_delivered: {
     label: 'Ciclo entregado',
-    description: 'Avisa al equipo con una tarea y asegura que exista el siguiente ciclo con su fecha prevista.',
+    description: 'Avisa al equipo con una tarea cuando se entrega un ciclo. La siguiente reposición se crea sola en su fecha de aviso.',
     defaults: {},
   },
   treatment_created: {

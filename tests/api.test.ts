@@ -46,7 +46,7 @@ describe('phase 0 API contract', () => {
     expect(document.paths['/api/v1/treatments/{id}/notice-preview'].get).toBeDefined();
     expect(document.paths['/api/v1/treatments/{id}/notice-logged'].post).toBeDefined();
     expect(document.paths['/api/v1/cycles/{id}/mark-prepared'].post).toBeDefined();
-    expect(document.paths['/api/v1/cycles/{id}/mark-not-picked-up'].post).toBeDefined();
+    expect(document.paths['/api/v1/cycles/{id}/follow-up'].post).toBeDefined();
     expect(document.paths['/api/v1/dashboard'].get).toBeDefined();
     expect(document.paths['/api/v1/dashboard/list'].get).toBeDefined();
     expect(document.paths['/api/v1/tasks'].get).toBeDefined();

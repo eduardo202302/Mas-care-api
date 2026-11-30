@@ -15,6 +15,18 @@ declare global {
   }
 }
 
+// Membership and company status are read on every request, and each read against the remote
+// database is a round trip, so they are cached briefly. Changes made through the Users and
+// Companies screens clear the entry right away; the short TTL only bounds how long another
+// server instance could keep serving stale data.
+const TTL_MS = 10_000;
+const membershipCache = new Map<string, { member: { roleId: string | null; isActive: boolean }; companyStatus: string | null | undefined; expiresAt: number }>();
+
+export function invalidateTenantAccess(organizationId: string, userId?: string) {
+  if (userId) membershipCache.delete(`${organizationId}:${userId}`);
+  else for (const key of membershipCache.keys()) if (key.startsWith(`${organizationId}:`)) membershipCache.delete(key);
+}
+
 export async function resolveTenant(req: Request, _res: Response, next: NextFunction) {
   try {
     const session = await (await import('./auth.js')).auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
@@ -32,10 +44,19 @@ export async function resolveTenant(req: Request, _res: Response, next: NextFunc
       if (memberships.length === 1) orgId = memberships[0]!.organizationId;
     }
     if (!orgId) throw new ApiError(403, 'ORGANIZATION_REQUIRED', 'Select an active organization');
-    const member = await prisma.member.findFirst({ where: { userId: session.user.id, organizationId: orgId }, select: { roleId: true, isActive: true } });
-    if (!member) throw new ApiError(403, 'TENANT_FORBIDDEN', 'Organization access denied');
-    const company = await prisma.organization.findUnique({ where: { id: orgId }, select: { status: true } });
-    if (company?.status === 'inactive' && !isPlatformOwner(session.user.email)) {
+    const cacheKey = `${orgId}:${session.user.id}`;
+    let cached = membershipCache.get(cacheKey);
+    if (!cached || cached.expiresAt <= Date.now()) {
+      const [found, company] = await Promise.all([
+        prisma.member.findFirst({ where: { userId: session.user.id, organizationId: orgId }, select: { roleId: true, isActive: true } }),
+        prisma.organization.findUnique({ where: { id: orgId }, select: { status: true } }),
+      ]);
+      if (!found) throw new ApiError(403, 'TENANT_FORBIDDEN', 'Organization access denied');
+      cached = { member: found, companyStatus: company?.status, expiresAt: Date.now() + TTL_MS };
+      if (found.roleId) membershipCache.set(cacheKey, cached);
+    }
+    const { member, companyStatus } = cached;
+    if (companyStatus === 'inactive' && !isPlatformOwner(session.user.email)) {
       throw new ApiError(403, 'COMPANY_INACTIVE', 'Tu compañía está inactiva. Contacta a un administrador.');
     }
     if (!member.isActive) throw new ApiError(403, 'USER_INACTIVE', 'Tu usuario está inactivo. Contacta a un administrador.');

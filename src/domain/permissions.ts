@@ -9,8 +9,13 @@ export const actions = [
   'doctors:read', 'doctors:write', 'specialties:read', 'specialties:write',
   'medical-centers:read', 'medical-centers:write', 'health-conditions:read', 'health-conditions:write',
   'dose:log', 'dose:correct', 'inventory:purchase', 'inventory:adjust', 'inventory:settings:write',
+  'cycles:view-all', 'treatments:change-responsible',
 ] as const;
 export type Action = (typeof actions)[number];
+
+/** Permissions a role holds on top of the ones its screens derive; they are chosen on the Permissions tab. */
+export const extraPermissions = ['cycles:view-all', 'treatments:change-responsible'] as const satisfies readonly Action[];
+export type ExtraPermission = (typeof extraPermissions)[number];
 
 /** What the signed-in member's role allows. Loaded from the database, never from code. */
 export type PermissionSet = ReadonlySet<Action>;

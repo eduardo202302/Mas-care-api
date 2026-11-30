@@ -96,7 +96,7 @@ async function planOrganization(tx: Tx, organizationId: string, now: Date, onlyE
 
   const [notices, activities, pendingOutbox, templates, telegramLinks] = await Promise.all([
     tx.notice.findMany({ where: { cycleId: { in: cycleIds } }, orderBy: { sentAt: 'desc' }, select: { cycleId: true, sentAt: true, mode: true, status: true } }),
-    tx.activity.findMany({ where: { cycleId: { in: cycleIds }, type: { in: ['notice', 'call'] } }, orderBy: { occurredAt: 'desc' }, select: { cycleId: true, occurredAt: true, metadata: true } }),
+    tx.activity.findMany({ where: { cycleId: { in: cycleIds }, type: { in: ['notice', 'call', 'cycle_moved'] } }, orderBy: { occurredAt: 'desc' }, select: { cycleId: true, occurredAt: true, metadata: true } }),
     tx.outboxMessage.findMany({ where: { cycleId: { in: cycleIds }, status: { in: ['pending', 'sending'] } }, select: { cycleId: true } }),
     tx.messageTemplate.findMany({
       where: { isActive: true, kind: 'refill_notice', OR: [{ channel: 'whatsapp', waStatus: 'approved' }, { channel: 'telegram' }] },

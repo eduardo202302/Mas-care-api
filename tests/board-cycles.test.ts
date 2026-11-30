@@ -36,7 +36,7 @@ describe.skipIf(!enabled)('board: column totals and cycle creation', () => {
     const after = (await agent.get(`/api/v1/cycles/eligible-treatments?q=${encodeURIComponent(`Fictional cycle ${suffix}`)}`).expect(200)).body.data as { id: string }[];
     expect(after.map((row) => row.id)).toContain(treatment.id);
     const created = await agent.post('/api/v1/cycles').send({ treatment_id: treatment.id }).expect(201);
-    // Toda reposición nueva nace en "Por avisar" (etapa inicial "Creado").
+    // Toda reposición nueva nace en "Por avisar" (etapa inicial "Pendiente").
     expect(created.body.status).toBe('to_notify');
   });
 

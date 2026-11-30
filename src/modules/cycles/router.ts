@@ -6,19 +6,23 @@ import { ApiError } from '../../infra/errors.js';
 import { canAccessBranch, findAccessiblePatient } from '../../infra/patient-access.js';
 import { requiredBranchScope } from '../../infra/branch-scope.js';
 import { withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds } from '../../lib/search.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../infra/validate.js';
 import { record } from '../audit/record.js';
 import { cycleParams } from '../../schemas/delivery.js';
-import { cycleBatchInput, cycleCloseExternalInput, cycleCreateInput, cycleEditInput, cyclePendingDoseInput, cycleExpectedOnInput, cycleListQuery, cycleMoveInput, eligibleTreatmentsQuery } from '../../schemas/board.js';
+import { cycleBatchInput, cycleCloseExternalInput, cycleCreateInput, cycleEditInput, cyclePendingDoseInput, cycleExpectedOnInput, cycleFollowUpInput, cycleListQuery, cycleMoveInput, eligibleTreatmentsQuery } from '../../schemas/board.js';
 import { validateCycleMove } from '../../domain/cycleTransitions.js';
 import { branchScope, dateOnly, loadCycleCard, settingsFor, tableData, todayOnly } from '../board/service.js';
 import { resolveInsertion } from '../board/positions.js';
 import { columnOf } from '../pipelines/router.js';
 import { initialStageId } from '../pipelines/initialStage.js';
 import { assertNotCancelled, isInCancelledStage, stageNameFor } from '../pipelines/cancelledStage.js';
-import { calculateCoverageEndOn } from '../../domain/coverage.js';
-import { applyPendingDoseSchedule, effectiveDoseRate } from '../treatments/router.js';
+import { calculateCoverageEndOn, coverageReachesEndDate } from '../../domain/coverage.js';
+import { applyPendingDoseSchedule, assertPrescriptionValid, deliverCore, effectiveDoseRate, settleUnloggedConsumption, syncCoverageFromInventory } from '../treatments/router.js';
+import { canFollowUp, isClosingState, missingFields, type FollowUpState } from '../../domain/cycleFollowUp.js';
+import { deriveFollowUpState, followUpPayload, loadPickupHours, recordIfChanged, recordStatusEvent } from './followUp.js';
+import { pickupProblem } from '../../domain/pickupHours.js';
 import { doseScheduleCreateInput } from '../../schemas/dose.js';
 
 export const cyclesRouter = Router();
@@ -77,41 +81,10 @@ cyclesRouter.post('/:id/mark-prepared', validateParams(cycleParams), async (req,
   res.json(result);
 });
 
-cyclesRouter.post('/:id/mark-not-picked-up', validateParams(cycleParams), async (req, res) => {
-  const tenant = req.tenant!;
-  requirePermission(tenant.permissions, 'treatments:write');
-  const { id } = res.locals.validatedParams as z.infer<typeof cycleParams>;
-  const result = await withTenant(tenant.organizationId, async (tx) => {
-    const cycle = await findCycle(tx, tenant, id);
-    if (!cycle) throw new ApiError(404, 'NOT_FOUND', 'Refill cycle not found');
-    if (cycle.closedAt) throw new ApiError(409, 'INVALID_STATUS', 'Cycle is already closed');
-    await assertNotCancelled(tx, cycle);
-    const updated = await tx.refillCycle.update({
-      where: { organizationId_id: { organizationId: tenant.organizationId, id } },
-      data: { status: 'not_picked_up', closedAt: new Date(), version: { increment: 1 } },
-    });
-    await tx.activity.create({
-      data: {
-        organizationId: tenant.organizationId,
-        patientId: cycle.treatment.patientId,
-        treatmentId: cycle.treatment.id,
-        cycleId: cycle.id,
-        type: 'treatment_updated',
-        body: 'Ciclo marcado como no retirado',
-        metadata: { cycle_status: 'not_picked_up' },
-        authorId: tenant.userId,
-      },
-    });
-    await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'cycle.mark_not_picked_up', subjectId: id });
-    return updated;
-  });
-  res.json(result);
-});
 /**
- * Cierra el ciclo cuando el medicamento se compró fuera de la farmacia. Se usa
- * desde «Marcar entregado» y «Marcar no retirado» cuando el paciente responde
- * que lo consiguió en otro lado: registra la compra externa, cierra el ciclo con
- * el resultado indicado y (si lo recibió) extiende la cobertura del tratamiento.
+ * Cierra el ciclo cuando el medicamento se compró fuera de la farmacia (Compra
+ * Externa): registra la compra, cierra el ciclo como entregado y extiende la
+ * cobertura del tratamiento.
  */
 cyclesRouter.post('/:id/close-external', validateParams(cycleParams), validateBody(cycleCloseExternalInput), async (req, res) => {
   const tenant = req.tenant!;
@@ -126,7 +99,33 @@ cyclesRouter.post('/:id/close-external', validateParams(cycleParams), validateBo
     if (!cycle) throw new ApiError(404, 'NOT_FOUND', 'Refill cycle not found');
     if (cycle.closedAt) throw new ApiError(409, 'CYCLE_CLOSED', 'El ciclo ya está cerrado');
     await assertNotCancelled(tx, cycle);
+    const fromState = await deriveFollowUpState(tx, cycle);
+    const closed = await closeExternalCore(tx, tenant, cycle, input);
+    await recordStatusEvent(tx, tenant, {
+      cycleId: cycle.id,
+      treatmentId: cycle.treatmentId,
+      fromState,
+      toState: 'compra_externa',
+      pharmacy: input.place ?? null,
+      purchasedOn: dateOnly(input.purchased_on),
+      quantity: input.quantity,
+      note: input.notes ?? null,
+    });
+    return closed;
+  });
+  res.status(201).json(result);
+});
+
+type CloseExternalCycle = Prisma.RefillCycleGetPayload<{ include: { treatment: true } }>;
+
+async function closeExternalCore(
+  tx: Prisma.TransactionClient,
+  tenant: NonNullable<Express.Request['tenant']>,
+  cycle: CloseExternalCycle,
+  input: z.infer<typeof cycleCloseExternalInput>,
+) {
     const purchasedOn = dateOnly(input.purchased_on);
+    await settleUnloggedConsumption(tx, tenant, cycle.treatment);
 
     const purchase = await tx.externalPurchase.create({
       data: {
@@ -151,40 +150,37 @@ cyclesRouter.post('/:id/close-external', validateParams(cycleParams), validateBo
       } as Prisma.InventoryEntryUncheckedCreateInput,
     });
 
-    const delivered = input.outcome === 'delivered';
     // Un cambio de dosis pedido desde la reposición se aplica recién al entregarla.
-    if (delivered) await applyPendingDoseSchedule(tx, tenant, cycle.treatment, cycle, purchasedOn);
-    // Solo se extiende la cobertura si el paciente recibió el medicamento.
-    const coverageEndOn = delivered
-      ? calculateCoverageEndOn({
-        startDate: cycle.treatment.startDate,
-        quantityPerCycle: cycle.treatment.quantityPerCycle.toString(),
-        ...await effectiveDoseRate(tx, cycle.treatmentId, cycle.treatment),
+    await applyPendingDoseSchedule(tx, tenant, cycle.treatment, cycle, purchasedOn);
+    const coverageEndOn = calculateCoverageEndOn({
+      startDate: cycle.treatment.startDate,
+      quantityPerCycle: cycle.treatment.quantityPerCycle.toString(),
+      ...await effectiveDoseRate(tx, cycle.treatmentId, cycle.treatment),
+      lastDeliveryOn: purchasedOn,
+      lastDeliveryQuantity: input.quantity,
+      previousCoverageEndOn: cycle.treatment.coverageEndOn,
+      coverageManuallyAdjusted: false,
+    });
+    await tx.treatment.update({
+      where: { organizationId_id: { organizationId: tenant.organizationId, id: cycle.treatmentId } },
+      data: {
         lastDeliveryOn: purchasedOn,
-        lastDeliveryQuantity: input.quantity,
+        deliveredQuantity: input.quantity,
+        coverageEndOn,
         coverageManuallyAdjusted: false,
-      })
-      : null;
-    if (coverageEndOn) {
-      await tx.treatment.update({
-        where: { organizationId_id: { organizationId: tenant.organizationId, id: cycle.treatmentId } },
-        data: {
-          lastDeliveryOn: purchasedOn,
-          coverageEndOn,
-          coverageManuallyAdjusted: false,
-          coverageAdjustReason: null,
-        },
-      });
-    }
+        coverageAdjustReason: null,
+      },
+    });
 
     const closed = await tx.refillCycle.update({
       where: { organizationId_id: { organizationId: tenant.organizationId, id: cycle.id } },
       data: {
-        status: input.outcome,
+        status: 'delivered',
         closedAt: new Date(),
         version: { increment: 1 },
       },
     });
+    await syncCoverageFromInventory(tx, tenant, cycle.treatmentId);
 
     await tx.activity.create({
       data: {
@@ -198,7 +194,7 @@ cyclesRouter.post('/:id/close-external', validateParams(cycleParams), validateBo
           external_purchase_id: purchase.id,
           quantity: input.quantity,
           place: input.place ?? null,
-          cycle_outcome: input.outcome,
+          cycle_outcome: 'delivered',
           next_cycle_id: null,
         },
         authorId: tenant.userId,
@@ -209,11 +205,149 @@ cyclesRouter.post('/:id/close-external', validateParams(cycleParams), validateBo
       actorId: tenant.userId,
       action: 'cycle.close_external',
       subjectId: cycle.id,
-      metadata: { outcome: input.outcome },
+      metadata: { outcome: 'delivered' },
     });
     return { cycle: closed, purchase, next_cycle: null };
+}
+
+cyclesRouter.get('/:id/follow-up', validateParams(cycleParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'treatments:read');
+  const { id } = res.locals.validatedParams as z.infer<typeof cycleParams>;
+  const result = await withTenant(tenant.organizationId, async (tx) => {
+    const cycle = await findCycle(tx, tenant, id);
+    if (!cycle) throw new ApiError(404, 'NOT_FOUND', 'Refill cycle not found');
+    return followUpPayload(tx, id);
   });
-  res.status(201).json(result);
+  res.json(result);
+});
+
+const noticeChannelLabel = { whatsapp: 'WhatsApp', email: 'Gmail', telegram: 'Telegram', call: 'Llamada' } as const;
+const moveTargets = {
+  avisado: 'notified',
+  confirmado: 'confirmed',
+  cancelado: 'confirmed',
+  preparado: 'prepared',
+  entregado_mensajero: 'prepared',
+  entregado: 'prepared',
+} as const;
+const stageNameByState = { cancelado: 'Cancelado', entregado_mensajero: 'Entregado a Mensajero', entregado: 'Retiro Cliente' } as const;
+
+/** Cambia el estado de seguimiento de una reposición, validando la transición y los datos del paso, y guarda su fecha y hora. */
+cyclesRouter.post('/:id/follow-up', validateParams(cycleParams), validateBody(cycleFollowUpInput), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'treatments:write');
+  const { id } = res.locals.validatedParams as z.infer<typeof cycleParams>;
+  const input = req.body as z.infer<typeof cycleFollowUpInput>;
+  const to: FollowUpState = input.to_state;
+  const result = await withTenant(tenant.organizationId, async (tx) => {
+    const cycle = await tx.refillCycle.findFirst({
+      where: { AND: [{ id }, await branchScope(tx, tenant)] },
+      include: { treatment: true },
+    });
+    if (!cycle) throw new ApiError(404, 'NOT_FOUND', 'Refill cycle not found');
+    if (cycle.version !== input.expected_version) {
+      throw new ApiError(409, 'STALE_VERSION', 'The cycle was changed by someone else');
+    }
+    if (cycle.closedAt) throw new ApiError(409, 'CYCLE_CLOSED', 'El ciclo ya está cerrado');
+    const from = await deriveFollowUpState(tx, cycle);
+    if (!canFollowUp(from, to)) {
+      throw new ApiError(400, 'INVALID_TRANSITION', `No se puede pasar de «${from}» a «${to}»`);
+    }
+    const missing = missingFields(to, input);
+    if (missing.length) {
+      throw new ApiError(400, 'VALIDATION_ERROR', 'Faltan datos obligatorios', Object.fromEntries(missing.map((field) => [field, 'Obligatorio'])));
+    }
+
+    if (to === 'entregado' && input.pickup_at) {
+      const hours = await loadPickupHours(tx, tenant.organizationId, cycle.branchId);
+      const problem = hours ? pickupProblem(new Date(input.pickup_at), hours.timezone, hours) : null;
+      if (problem) throw new ApiError(400, 'VALIDATION_ERROR', problem, { pickup_at: problem });
+    }
+
+    let warnings: Array<{ code: string; message: string }> = [];
+    let incidentId: string | null = null;
+    if (isClosingState(to)) {
+      await assertNotCancelled(tx, cycle);
+      if (to === 'entregado_cliente') {
+        if (cycle.treatment.status !== 'active') throw new ApiError(409, 'INVALID_STATUS', 'Only active treatments can receive deliveries');
+        await assertPrescriptionValid(tx, tenant.organizationId, cycle.treatment);
+        await deliverCore(tx, tenant, cycle.treatment, cycle, {
+          quantity: input.quantity ?? Number(cycle.expectedQuantity),
+          delivered_on: input.delivered_on ?? input.delivered_at?.slice(0, 10) ?? todayOnly().toISOString().slice(0, 10),
+          picked_up_by: input.picked_up_by ?? 'patient',
+          picked_up_by_name: null,
+          notes: input.note ?? null,
+          open_next_cycle: false,
+        }, null);
+      } else {
+        await closeExternalCore(tx, tenant, cycle, {
+          quantity: input.quantity!,
+          purchased_on: input.purchased_on!,
+          place: input.pharmacy ?? null,
+          notes: input.note ?? null,
+        });
+      }
+    } else {
+      let stageId: string | undefined;
+      if (to === 'cancelado' || to === 'entregado_mensajero' || to === 'entregado') {
+        const stageName = stageNameByState[to];
+        const stage = await tx.pipelineStage.findFirst({
+          where: { systemStatus: moveTargets[to], name: { equals: stageName, mode: 'insensitive' }, pipeline: { key: 'refill_cycles' } },
+          select: { id: true },
+        });
+        if (!stage) throw new ApiError(409, 'STAGE_NOT_FOUND', `Falta la etapa «${stageName}» en el tablero`);
+        stageId = stage.id;
+      }
+      const channel = input.channel && to !== 'preparado' ? input.channel : null;
+      const headline = channel
+        ? `${channel === 'call' ? 'Llamada' : `Mensaje por ${noticeChannelLabel[channel]}`} · ${to === 'avisado' ? 'Aviso' : to === 'confirmado' ? 'Confirmación' : 'Cancelación'}${input.contact_name ? ` · Habló con: ${input.contact_name}` : ''}`
+        : null;
+      const pickupDay = input.pickup_on ?? input.pickup_at?.slice(0, 10);
+      const pickup = (to === 'preparado' || to === 'entregado') && pickupDay ? `Fecha de recogida: ${pickupDay.split('-').reverse().join('/')}` : null;
+      // Una sola entrada en el historial del paciente: el cambio de estado y el contacto.
+      const moved = await moveCycleTx(tx, tenant, id, {
+        to_status: moveTargets[to as keyof typeof moveTargets],
+        expected_version: input.expected_version,
+        ...(stageId ? { stage_id: stageId } : {}),
+        ...(input.confirm_out_of_stock ? { confirm_out_of_stock: true } : {}),
+      }, {
+        state: to,
+        body: [headline, pickup, input.note].filter(Boolean).join('\n'),
+        metadata: channel
+          ? { channel, logged: true, contact_name: input.contact_name ?? null, note: input.note ?? null }
+          : { note: input.note ?? null },
+      });
+      warnings = moved.warnings;
+      incidentId = moved.incident_id;
+      if (to === 'avisado' && channel) {
+        await tx.refillCycle.update({
+          where: { organizationId_id: { organizationId: tenant.organizationId, id } },
+          data: { noticeAttempts: { increment: 1 }, version: { increment: 1 } },
+        });
+      }
+    }
+
+    await recordStatusEvent(tx, tenant, {
+      cycleId: cycle.id,
+      treatmentId: cycle.treatmentId,
+      fromState: from,
+      toState: to,
+      channel: input.channel ?? null,
+      contactName: input.contact_name ?? null,
+      note: input.note ?? null,
+      deliveredBy: input.delivered_by ?? null,
+      pharmacy: input.pharmacy ?? null,
+      purchasedOn: input.purchased_on ? dateOnly(input.purchased_on) : null,
+      deliveredAt: to === 'entregado_cliente' ? new Date(input.delivered_at ?? Date.now()) : null,
+      pickupOn: (to === 'preparado' || to === 'entregado') && (input.pickup_on ?? input.pickup_at) ? dateOnly(input.pickup_on ?? input.pickup_at!.slice(0, 10)) : null,
+      pickupAt: to === 'entregado' && input.pickup_at ? new Date(input.pickup_at) : null,
+      quantity: input.quantity ?? null,
+    });
+    await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'cycle.follow_up', subjectId: id, metadata: { from, to } });
+    return { ...await followUpPayload(tx, id), warnings, incident_id: incidentId };
+  });
+  res.json(result);
 });
 
 cyclesRouter.post('/:id/move', validateParams(cycleParams), validateBody(cycleMoveInput), async (req, res) => {
@@ -223,6 +357,23 @@ cyclesRouter.post('/:id/move', validateParams(cycleParams), validateBody(cycleMo
   const input = req.body as z.infer<typeof cycleMoveInput>;
 
   const result = await withTenant(tenant.organizationId, async (tx) => {
+    const before = await tx.refillCycle.findFirst({ where: { id }, select: { id: true, status: true, stageId: true, treatmentId: true } });
+    const fromState = before ? await deriveFollowUpState(tx, before) : null;
+    const moved = await moveCycleTx(tx, tenant, id, input);
+    if (before && fromState) await recordIfChanged(tx, tenant, before, fromState);
+    return moved;
+  });
+  res.json(result);
+});
+
+/** Mueve la reposición a otra columna/etapa (versión, existencias, posición e incidencia incluidas). Lo usan `/move` y el seguimiento. */
+export async function moveCycleTx(
+  tx: Prisma.TransactionClient,
+  tenant: NonNullable<Express.Request['tenant']>,
+  id: string,
+  input: z.infer<typeof cycleMoveInput>,
+  followUp?: { state: FollowUpState; body: string; metadata: Record<string, string | boolean | null> },
+) {
     const cycle = await tx.refillCycle.findFirst({
       where: { AND: [{ id }, await branchScope(tx, tenant)] },
       include: { treatment: { select: { id: true, patientId: true, status: true, medicationId: true } } },
@@ -244,7 +395,7 @@ cyclesRouter.post('/:id/move', validateParams(cycleParams), validateBody(cycleMo
 
     const warnings: Array<{ code: string; message: string }> = [];
     // Stock only gates the prepared column; other moves must stay cheap.
-    const mark = validation.to === 'prepared'
+    const mark = validation.to === 'prepared' && cycle.status !== 'prepared'
       ? await tx.medicationStockMark.findFirst({
         where: { branchId: cycle.branchId, medicationId: cycle.treatment.medicationId },
       })
@@ -348,8 +499,14 @@ cyclesRouter.post('/:id/move', validateParams(cycleParams), validateBody(cycleMo
         treatmentId: cycle.treatment.id,
         cycleId: cycle.id,
         type: 'cycle_moved',
-        body: '',
-        metadata: { from: cycle.status, to: validation.to, ...(fromStage ? { from_stage: fromStage } : {}), ...(toStage ? { to_stage: toStage } : {}) },
+        body: followUp?.body ?? '',
+        metadata: {
+          from: cycle.status,
+          to: validation.to,
+          ...(fromStage ? { from_stage: fromStage } : {}),
+          ...(toStage ? { to_stage: toStage } : {}),
+          ...(followUp ? { follow_up_state: followUp.state, ...followUp.metadata } : {}),
+        },
         authorId: tenant.userId,
       },
     });
@@ -357,9 +514,7 @@ cyclesRouter.post('/:id/move', validateParams(cycleParams), validateBody(cycleMo
     const card = await loadCycleCard(tx, tenant, id, settings, today);
     if (!card) throw new ApiError(404, 'NOT_FOUND', 'Refill cycle not found');
     return { ...card, card, warnings, incident_id: incidentId };
-  });
-  res.json(result);
-});
+}
 
 /** Puts the cycle in a stage of its current column (null = the column's first stage). Status and version do not change. */
 /**
@@ -409,7 +564,9 @@ cyclesRouter.patch('/:id/stage', validateParams(cycleParams), validateBody(z.obj
     }
     const fromStage = await stageNameFor(tx, cycle.status, cycle.stageId);
     const toStage = await stageNameFor(tx, cycle.status, stageId);
+    const fromState = await deriveFollowUpState(tx, cycle);
     await tx.refillCycle.update({ where: { organizationId_id: { organizationId: tenant.organizationId, id } }, data: { stageId } });
+    await recordIfChanged(tx, tenant, cycle, fromState);
     if (fromStage && toStage && fromStage !== toStage) {
       await tx.activity.create({
         data: {
@@ -571,12 +728,13 @@ cyclesRouter.get('/eligible-treatments', validateQuery(eligibleTreatmentsQuery),
   requirePermission(tenant.permissions, 'treatments:write');
   const query = res.locals.validatedQuery as z.infer<typeof eligibleTreatmentsQuery>;
   const data = await withTenant(tenant.organizationId, async (tx) => {
-    const rows = await tx.treatment.findMany({
+    const patientIds = query.q ? await accentInsensitiveIds(tx, 'patients', ['full_name'], query.q) : [];
+    let rows = await tx.treatment.findMany({
       where: {
         AND: [
           { status: 'active', cycles: { none: { closedAt: null, status: { in: [...OPEN] } } } },
           await requiredBranchScope(tx, tenant),
-          query.q ? { patient: { fullName: { contains: query.q, mode: 'insensitive' } } } : {},
+          query.q ? { patientId: { in: patientIds } } : {},
           query.patient_id ? { patientId: query.patient_id } : {},
         ],
       },
@@ -586,8 +744,10 @@ cyclesRouter.get('/eligible-treatments', validateQuery(eligibleTreatmentsQuery),
         responsibleUser: { select: { id: true, name: true } },
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      take: 50,
+      take: 200,
     });
+    // Solo se repone si el tratamiento no tiene fecha de fin o su cobertura aún no llega a ella.
+    rows = rows.filter((row) => !coverageReachesEndDate(row.endDate, row.coverageEndOn)).slice(0, 50);
     const branches = await tx.branch.findMany({ where: { id: { in: [...new Set(rows.map((row) => row.branchId))] } }, select: { id: true, name: true } });
     const branchNames = new Map(branches.map((branch) => [branch.id, branch.name]));
     return rows.map((row) => ({
@@ -596,14 +756,18 @@ cyclesRouter.get('/eligible-treatments', validateQuery(eligibleTreatmentsQuery),
       prescriber_name: row.prescriberName ?? null,
       branch_name: branchNames.get(row.branchId) ?? null,
       patient: { id: row.patient.id, name: row.patient.fullName },
-      medication: `${row.medication.genericName ?? row.medication.brandName ?? row.medication.presentation} ${row.medication.presentation}`.trim(),
-      dose_unit: row.medication.doseUnit,
-      presentation: row.medication.presentation,
+      medication_name: row.medication.genericName ?? row.medication.brandName ?? row.medication.presentation,
+      medication: `${row.medication.genericName ?? row.medication.brandName ?? row.medication.presentation} ${row.presentation ?? row.medication.presentation}`.trim(),
+      dose_unit: row.doseUnit ?? row.medication.doseUnit,
+      presentation: row.presentation ?? row.medication.presentation,
       created_at: row.createdAt.toISOString(),
       branch_id: row.branchId,
       quantity_per_cycle: row.quantityPerCycle.toString(),
       delivered_quantity: row.deliveredQuantity?.toString() ?? null,
+      quantity_to_consume: row.quantityToConsume?.toString() ?? null,
+      notice_lead_days: row.noticeLeadDays ?? null,
       coverage_end_on: row.coverageEndOn ? row.coverageEndOn.toISOString().slice(0, 10) : null,
+      end_date: row.endDate ? row.endDate.toISOString().slice(0, 10) : null,
       responsible: row.responsibleUser ? { id: row.responsibleUser.id, name: row.responsibleUser.name } : null,
     }));
   });
@@ -633,6 +797,9 @@ cyclesRouter.post('/', validateBody(cycleCreateInput), async (req, res) => {
       if (treatment.status !== 'active') throw new ApiError(409, 'INVALID_STATUS', 'Only active treatments can have cycles');
       if (await tx.refillCycle.findFirst({ where: { treatmentId: treatment.id, closedAt: null, status: { in: [...OPEN] } } })) {
         throw new ApiError(409, 'OPEN_CYCLE_EXISTS', 'The treatment already has an open cycle');
+      }
+      if (coverageReachesEndDate(treatment.endDate, treatment.coverageEndOn)) {
+        throw new ApiError(409, 'COVERAGE_REACHES_END_DATE', 'El tratamiento ya tiene cobertura hasta su fecha de fin: no necesita más reposiciones.');
       }
     } else {
       if (!await findAccessiblePatient(tx, tenant, input.patient_id!, { archivedAt: null })) {
@@ -680,9 +847,10 @@ cyclesRouter.post('/', validateBody(cycleCreateInput), async (req, res) => {
         // Toda reposición nueva entra en "Creado" (estado "Por avisar", etapa inicial); de ahí la mueve el usuario.
         status: 'to_notify',
         stageId: await initialStageId(tx),
+        createdByUserId: tenant.userId,
         expectedOn,
         expectedQuantity: input.expected_quantity ?? treatment.deliveredQuantity ?? treatment.quantityPerCycle,
-        suggestedNoticeOn: new Date(expectedOn.getTime() - settings.noticeLeadDays * 86_400_000),
+        suggestedNoticeOn: new Date(expectedOn.getTime() - (treatment.noticeLeadDays ?? settings.noticeLeadDays) * 86_400_000),
         priority: input.priority ?? null,
         type: input.type ?? null,
         ...(input.treatment_id && input.pending_dose_schedule ? { pendingDoseSchedule: normalizePendingDose(input.pending_dose_schedule) } : {}),
@@ -708,6 +876,7 @@ cyclesRouter.post('/batch', validateBody(cycleBatchInput), async (req, res) => {
   const tenant = req.tenant!;
   const input = req.body as z.infer<typeof cycleBatchInput>;
   requirePermission(tenant.permissions, input.action === 'change_stage' || input.action === 'archive' ? 'cycle:move' : 'treatments:write');
+  if (input.action === 'assign_responsible') requirePermission(tenant.permissions, 'treatments:change-responsible');
   const result = await withTenant(tenant.organizationId, async (tx) => {
     const cycles = await tx.refillCycle.findMany({
       where: { AND: [{ id: { in: input.ids } }, await branchScope(tx, tenant)] },

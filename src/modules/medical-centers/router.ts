@@ -5,6 +5,7 @@ import { puede } from '../../domain/permissions.js';
 import { ApiError } from '../../infra/errors.js';
 import { resolvePaging } from '../../infra/pagination.js';
 import { withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds, idMatchWhere } from '../../lib/search.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../infra/validate.js';
 import { record } from '../audit/record.js';
@@ -22,19 +23,19 @@ medicalCentersRouter.get('/', validateQuery(medicalCenterListQuery), async (req,
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'medical-centers:read');
   const query = res.locals.validatedQuery as z.infer<typeof medicalCenterListQuery>;
-  const where: Prisma.MedicalCenterWhereInput = {
-    ...(query.isActive !== undefined && query.isActive !== 'all' ? { isActive: query.isActive === 'true' } : {}),
-    ...(query.centerType ? { centerType: query.centerType } : {}),
-    ...(query.q ? { OR: [
-      { name: { contains: query.q, mode: 'insensitive' } },
-      { rnc: { contains: query.q, mode: 'insensitive' } },
-    ] } : {}),
-  };
   const { page, rows, skip } = resolvePaging(query);
-  const [data, total] = await withTenant(tenant.organizationId, (tx) => Promise.all([
-    tx.medicalCenter.findMany({ where, orderBy: [{ name: 'asc' }], take: rows, skip }),
-    tx.medicalCenter.count({ where }),
-  ]));
+  const [data, total] = await withTenant(tenant.organizationId, async (tx) => {
+    const textIds = query.q ? await accentInsensitiveIds(tx, 'medical_centers', ['name', 'rnc'], query.q) : [];
+    const where: Prisma.MedicalCenterWhereInput = {
+      ...(query.isActive !== undefined && query.isActive !== 'all' ? { isActive: query.isActive === 'true' } : {}),
+      ...(query.centerType ? { centerType: query.centerType } : {}),
+      ...(query.q ? await idMatchWhere(tx, 'medical_centers', textIds, query.q) : {}),
+    };
+    return Promise.all([
+      tx.medicalCenter.findMany({ where, orderBy: [{ name: 'asc' }], take: rows, skip }),
+      tx.medicalCenter.count({ where }),
+    ]);
+  });
   res.json({ data, total, page, rows });
 });
 

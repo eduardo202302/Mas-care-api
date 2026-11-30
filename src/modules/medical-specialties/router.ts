@@ -5,6 +5,7 @@ import { puede } from '../../domain/permissions.js';
 import { ApiError } from '../../infra/errors.js';
 import { resolvePaging } from '../../infra/pagination.js';
 import { withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds, idMatchWhere } from '../../lib/search.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../infra/validate.js';
 import { record } from '../audit/record.js';
@@ -26,15 +27,18 @@ medicalSpecialtiesRouter.get('/', validateQuery(specialtyListQuery), async (req,
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'specialties:read');
   const query = res.locals.validatedQuery as z.infer<typeof specialtyListQuery>;
-  const where: Prisma.MedicalSpecialtyWhereInput = {
-    ...(query.isActive !== undefined && query.isActive !== 'all' ? { isActive: query.isActive === 'true' } : {}),
-    ...(query.q ? { name: { contains: query.q, mode: 'insensitive' } } : {}),
-  };
   const { page, rows, skip } = resolvePaging(query);
-  const [data, total] = await withTenant(tenant.organizationId, (tx) => Promise.all([
-    tx.medicalSpecialty.findMany({ where, orderBy: [{ name: 'asc' }], take: rows, skip }),
-    tx.medicalSpecialty.count({ where }),
-  ]));
+  const [data, total] = await withTenant(tenant.organizationId, async (tx) => {
+    const textIds = query.q ? await accentInsensitiveIds(tx, 'medical_specialties', ['name'], query.q) : [];
+    const where: Prisma.MedicalSpecialtyWhereInput = {
+      ...(query.isActive !== undefined && query.isActive !== 'all' ? { isActive: query.isActive === 'true' } : {}),
+      ...(query.q ? await idMatchWhere(tx, 'medical_specialties', textIds, query.q) : {}),
+    };
+    return Promise.all([
+      tx.medicalSpecialty.findMany({ where, orderBy: [{ name: 'asc' }], take: rows, skip }),
+      tx.medicalSpecialty.count({ where }),
+    ]);
+  });
   res.json({ data, total, page, rows });
 });
 

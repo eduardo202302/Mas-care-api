@@ -5,6 +5,7 @@ import { puede } from '../../domain/permissions.js';
 import { ApiError } from '../../infra/errors.js';
 import { resolvePaging } from '../../infra/pagination.js';
 import { withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds, idMatchWhere } from '../../lib/search.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../infra/validate.js';
 import { record } from '../audit/record.js';
@@ -35,24 +36,23 @@ doctorsRouter.get('/', validateQuery(doctorListQuery), async (req, res) => {
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'doctors:read');
   const query = res.locals.validatedQuery as z.infer<typeof doctorListQuery>;
-  const where: Prisma.DoctorWhereInput = {
-    ...(query.isActive !== undefined && query.isActive !== 'all' ? { isActive: query.isActive === 'true' } : {}),
-    ...(query.specialtyId ? { specialties: { some: { specialtyId: query.specialtyId } } } : {}),
-    ...(query.medicalCenterId ? { medicalCenters: { some: { medicalCenterId: query.medicalCenterId, isActive: true } } } : {}),
-    ...(query.q ? { OR: [
-      { firstName: { contains: query.q, mode: 'insensitive' } },
-      { lastName: { contains: query.q, mode: 'insensitive' } },
-      { licenseNumber: { contains: query.q, mode: 'insensitive' } },
-    ] } : {}),
-  };
   const { page, rows, skip } = resolvePaging(query);
-  const [data, total] = await withTenant(tenant.organizationId, (tx) => Promise.all([
-    tx.doctor.findMany({
-      where, orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }], take: rows, skip,
-      include: { specialties: { include: { specialty: true } }, medicalCenters: { where: { isActive: true }, include: { medicalCenter: true } } },
-    }),
-    tx.doctor.count({ where }),
-  ]));
+  const [data, total] = await withTenant(tenant.organizationId, async (tx) => {
+    const textIds = query.q ? await accentInsensitiveIds(tx, 'doctors', ['first_name', 'last_name', 'license_number'], query.q) : [];
+    const where: Prisma.DoctorWhereInput = {
+      ...(query.isActive !== undefined && query.isActive !== 'all' ? { isActive: query.isActive === 'true' } : {}),
+      ...(query.specialtyId ? { specialties: { some: { specialtyId: query.specialtyId } } } : {}),
+      ...(query.medicalCenterId ? { medicalCenters: { some: { medicalCenterId: query.medicalCenterId, isActive: true } } } : {}),
+      ...(query.q ? await idMatchWhere(tx, 'doctors', textIds, query.q) : {}),
+    };
+    return Promise.all([
+      tx.doctor.findMany({
+        where, orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }], take: rows, skip,
+        include: { specialties: { include: { specialty: true } }, medicalCenters: { where: { isActive: true }, include: { medicalCenter: true } } },
+      }),
+      tx.doctor.count({ where }),
+    ]);
+  });
   res.json({ data, total, page, rows });
 });
 

@@ -10,6 +10,8 @@ export const deliveryInput = z.object({
   picked_up_by: pickedUpBy,
   picked_up_by_name: z.string().trim().min(1).max(160).nullable().optional(),
   notes: z.string().trim().max(5000).nullable().optional(),
+  /** Sucursal donde se entregó; por defecto la del tratamiento. */
+  branch_id: z.string().min(1).optional(),
   /** Por defecto no se abre la siguiente reposición: se crea a mano desde "Crear Reposición". */
   open_next_cycle: z.boolean().default(false),
 }).strict();

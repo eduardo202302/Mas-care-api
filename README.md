@@ -171,9 +171,8 @@ Todo lo de esta sección filtra por organización (RLS más extensión Prisma) y
 
 ### Etapas del pipeline
 
-- `GET /api/v1/pipelines/refill-cycles` (cualquier miembro) y `PUT /api/v1/pipelines/refill-cycles` (`settings:write`).
-- El pipeline se crea al primer acceso con las cinco columnas del tablero. Cada etapa guarda nombre, descripción, color y posición, y se asocia a un grupo fijo de estados del ciclo (`system_status`). Por eso **se pueden renombrar, recolorear y reordenar, pero no añadir ni quitar etapas**: el `PUT` debe enviar exactamente las etapas existentes (`409 STAGES_LOCKED`). Esto también impide dejar el pipeline vacío o borrar una etapa con ciclos.
-- El campo `key` deja el modelo preparado para más de un pipeline; la interfaz solo muestra el de ciclos.
+- `GET /api/v1/pipelines/refill-cycles` (cualquier miembro). Las etapas son fijas y vienen por defecto (Creado, Avisado, Confirmado, Cancelado, Preparado, Entregado a Mensajero, Retiro Cliente, Compra Externa); no hay endpoint ni pantalla para crearlas, editarlas, reordenarlas o borrarlas. Se crean al primer acceso de cada organización.
+- `PATCH /cycles/:id/stage` sigue moviendo un ciclo entre las etapas de su columna.
 
 ### Tablero y tabla
 
@@ -234,7 +233,7 @@ En la web: Avisos (cola de envíos y respuestas sin asignar), pausar avisos y co
 
 **Funcionalidad**
 
-- Etapas del pipeline: las cinco columnas del tablero siguen siendo fijas (enum `RefillCycleStatus`); dentro de cada una se pueden añadir y borrar etapas (subetapas). El ciclo guarda `stage_id` (nulo = primera etapa de su columna) y cambiarlo con `PATCH /cycles/:id/stage` no altera estado, versión ni cálculo derivado. No se borra una etapa con ciclos ni la última de su columna. El tablero sigue agrupando por columna: la subetapa se ve y se cambia con un selector en la tarjeta, no es una columna propia.
+- Etapas del pipeline: fijas y por defecto (sin módulo de edición). Las cinco columnas del tablero son el enum `RefillCycleStatus`; el ciclo guarda `stage_id` (nulo = primera etapa de su columna) y cambiarlo con `PATCH /cycles/:id/stage` no altera estado, versión ni cálculo derivado.
 - Propiedades personalizadas: se exportan (columnas `custom:<clave>`; las de paciente en pacientes, las de tratamiento en ciclos), se importan para pacientes y tratamientos (destino `custom:<clave>` en el mapeo) y se pueden mostrar como columna en las tablas de pacientes y de ciclos (la de ciclos muestra las del tratamiento). Las vistas guardadas conservan columnas y filtro.
 - Tabla de ciclos: columna «Etapa» y filtro `stage_id`; la etapa se resuelve igual que en el tablero (la primera de la columna si el ciclo no apunta a ninguna).
 - Importación de tratamientos (`POST /imports/treatments[/preview]`, requiere `imports:write` y `treatments:write`): el paciente se identifica por documento o teléfono, el medicamento por nombre (y presentación si hay varios) y la sucursal por nombre (por defecto la del paciente). Cada fila crea el tratamiento con su primer ciclo igual que la API; se rechaza si el paciente ya tiene ese medicamento activo.

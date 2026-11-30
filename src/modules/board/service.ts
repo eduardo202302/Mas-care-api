@@ -5,6 +5,7 @@ import { boardColumns, type BoardColumn } from '../../domain/cycleTransitions.js
 import { accessibleBranchIds } from '../../infra/branch-scope.js';
 import { ApiError } from '../../infra/errors.js';
 import { withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds } from '../../lib/search.js';
 import { findOrCreateSetting } from '../../infra/settings.js';
 import { paginate } from '../../infra/pagination.js';
 import type { z } from 'zod';
@@ -31,11 +32,13 @@ export const todayOnly = () => toDateOnly(new Date());
 
 const cardInclude = {
   branch: { select: { id: true, name: true, labelColor: true } },
+  createdBy: { select: { id: true, name: true } },
   treatment: {
     select: {
       id: true,
       patientId: true,
       medicationId: true,
+      presentation: true,
       responsibleUserId: true,
       customValues: true,
       responsibleUser: { select: { id: true, name: true } },
@@ -78,7 +81,7 @@ export const cardOrderBy: Prisma.RefillCycleOrderByWithRelationInput[] = [
   { id: 'asc' },
 ];
 
-const tableOrderBy = cardOrderBy;
+const tableOrderBy: Prisma.RefillCycleOrderByWithRelationInput[] = [{ createdAt: 'desc' }, { id: 'desc' }];
 
 export function medicationName(medication: BoardCycle['treatment']['medication']): string {
   return medication.brandName ?? medication.genericName ?? medication.activeIngredient ?? medication.presentation;
@@ -138,13 +141,14 @@ export function presentCard(
     created_at: cycle.createdAt.toISOString(),
     pending_dose_schedule: (cycle.pendingDoseSchedule ?? null) as Record<string, string> | null,
     treatment_custom_values: treatment.customValues,
+    treatment_status: treatment.status,
     patient: { id: treatment.patient.id, nombre: treatment.patient.fullName, full_name: treatment.patient.fullName },
     medication: {
       id: treatment.medication.id,
       nombre: medicationName(treatment.medication),
       name: medicationName(treatment.medication),
-      presentacion: treatment.medication.presentation,
-      presentation: treatment.medication.presentation,
+      presentacion: treatment.presentation ?? treatment.medication.presentation,
+      presentation: treatment.presentation ?? treatment.medication.presentation,
     },
     expected_on: cycle.expectedOn.toISOString().slice(0, 10),
     expected_quantity: cycle.expectedQuantity.toString(),
@@ -159,6 +163,7 @@ export function presentCard(
         name: treatment.responsibleUser.name,
       }
       : null,
+    created_by: cycle.createdBy ? { id: cycle.createdBy.id, nombre: cycle.createdBy.name } : null,
     branch: { id: cycle.branch.id, nombre: cycle.branch.name, name: cycle.branch.name, label_color: cycle.branch.labelColor },
     stock_level: stock?.level ?? null,
     stock_reviewed_at: stock?.reviewedAt.toISOString() ?? null,
@@ -198,7 +203,11 @@ export async function loadCycleCard(
 
 export async function branchScope(tx: Tx, tenant: Tenant): Promise<Prisma.RefillCycleWhereInput> {
   const ids = await accessibleBranchIds(tx, tenant);
-  return ids === null ? {} : { branchId: { in: ids } };
+  const conditions: Prisma.RefillCycleWhereInput[] = [];
+  if (ids !== null) conditions.push({ branchId: { in: ids } });
+  // Sin el permiso de ver todas las reposiciones, solo las de los tratamientos de los que es responsable.
+  if (!tenant.permissions.has('cycles:view-all')) conditions.push({ treatment: { is: { responsibleUserId: tenant.userId } } });
+  return conditions.length ? { AND: conditions } : {};
 }
 
 export async function incidentBranchScope(tx: Tx, tenant: Tenant): Promise<Prisma.IncidentWhereInput> {
@@ -279,7 +288,7 @@ export async function baseWhere(
   const treatment: Prisma.TreatmentWhereInput = {};
   if (filters.responsible_user_id) treatment.responsibleUserId = filters.responsible_user_id;
   if (filters.medication_id) treatment.medicationId = filters.medication_id;
-  if (filters.q) treatment.patient = { fullName: { contains: filters.q, mode: 'insensitive' } };
+  if (filters.q) treatment.patientId = { in: await accentInsensitiveIds(tx, 'patients', ['full_name'], filters.q) };
   const expectedOn: Prisma.DateTimeFilter = {};
   if (filters.expected_from) expectedOn.gte = dateOnly(filters.expected_from);
   if (filters.expected_to) expectedOn.lte = dateOnly(filters.expected_to);
@@ -288,6 +297,7 @@ export async function baseWhere(
   if (filters.branch_id) and.push({ branchId: filters.branch_id });
   if (Object.keys(treatment).length) and.push({ treatment: { is: treatment } });
   if (Object.keys(expectedOn).length) and.push({ expectedOn });
+  if (filters.expected_except) and.push({ NOT: { expectedOn: dateOnly(filters.expected_except) } });
   if (filters.created_from || filters.created_to) {
     // El día se cuenta en la hora del usuario: medianoche local = medianoche UTC + desfase.
     const shift = (filters.tz_offset ?? 0) * 60_000;

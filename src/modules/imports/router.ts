@@ -8,7 +8,7 @@ import { withTenant } from '../../infra/prisma.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { record } from '../audit/record.js';
 import { patientCreate } from '../../schemas/patient.js';
-import { medicationCreate } from '../../schemas/medication.js';
+import { medicationCreate, withMedicationOptions } from '../../schemas/medication.js';
 import { columnMapping } from '../../schemas/import.js';
 import { parseCsv } from './csv.js';
 import { validateCustomValues, type PropertyDef } from '../../domain/customProperties.js';
@@ -267,8 +267,8 @@ async function evaluatePatients(tx: Tx, table: Table, mapping: Record<string, st
   return out;
 }
 
-const medicationKey = (m: { brandName?: string | null | undefined; genericName?: string | null | undefined; activeIngredient?: string | null | undefined; presentation: string }) =>
-  `${normalizeKey(m.genericName ?? m.brandName ?? m.activeIngredient ?? '')}|${normalizeKey(m.presentation)}`;
+const medicationKey = (m: { brandName?: string | null | undefined; genericName?: string | null | undefined; activeIngredient?: string | null | undefined; presentation?: string | undefined }) =>
+  `${normalizeKey(m.genericName ?? m.brandName ?? m.activeIngredient ?? '')}|${normalizeKey(m.presentation ?? '')}`;
 
 async function evaluateMedications(tx: Tx, table: Table, mapping: Record<string, string>): Promise<Evaluated<MedicationData>> {
   const fieldIndex = resolveMapping(medicationSpec, table.columns, mapping);
@@ -478,16 +478,19 @@ const commitHandler = (entity: Entity): RequestHandler => async (req, res) => {
         });
         await tx.activity.create({ data: { organizationId: tenant.organizationId, patientId: patient.id, type: 'patient_created', body: '', authorId: tenant.userId } });
       } else {
-        const m = data as MedicationData;
+        const m = withMedicationOptions(data as MedicationData);
         await tx.medication.create({
           data: {
             organizationId: tenant.organizationId,
             brandName: m.brandName ?? null,
             genericName: m.genericName ?? null,
             activeIngredient: m.activeIngredient ?? null,
-            presentation: m.presentation,
-            doseUnit: m.doseUnit,
+            presentation: m.presentation!,
+            doseUnit: m.doseUnit ?? 'tablet',
             unitsPerPackage: m.unitsPerPackage ?? null,
+            presentations: m.presentations ?? [m.presentation!],
+            doseUnits: m.doseUnits ?? [m.doseUnit ?? 'tablet'],
+            unitsPerPackageOptions: m.unitsPerPackageOptions ?? [],
           },
         });
       }

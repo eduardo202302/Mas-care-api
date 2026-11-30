@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { derivedStatuses } from '../domain/coverage.js';
 import { boardColumns, refillCycleStatuses } from '../domain/cycleTransitions.js';
+import { followUpChannels, followUpStates } from '../domain/cycleFollowUp.js';
 import { pagingFields } from '../infra/pagination.js';
 
 const isoDate = z.string().date();
@@ -14,6 +15,8 @@ export const boardFilterFields = {
   q: z.string().trim().min(1).max(160).optional(),
   expected_from: isoDate.optional(),
   expected_to: isoDate.optional(),
+  /** Todas las reposiciones salvo las de ese día de venta (filtro "Ayer": todo menos hoy). */
+  expected_except: isoDate.optional(),
   /** Fecha de creación de la reposición (día local del usuario; `tz_offset` = minutos de `Date.getTimezoneOffset()`). */
   created_from: isoDate.optional(),
   created_to: isoDate.optional(),
@@ -41,6 +44,25 @@ export const cycleMoveInput = z.object({
   after_id: z.string().min(1).nullable().optional(),
   before_id: z.string().min(1).nullable().optional(),
   expected_version: z.coerce.number().int().min(0),
+  confirm_out_of_stock: z.boolean().optional(),
+}).strict();
+
+/** Cambio de estado desde el modal de seguimiento; los datos obligatorios dependen del estado destino (ver domain/cycleFollowUp). */
+export const cycleFollowUpInput = z.object({
+  to_state: z.enum(followUpStates),
+  expected_version: z.coerce.number().int().min(0),
+  channel: z.enum(followUpChannels).nullable().optional(),
+  contact_name: z.string().trim().max(160).nullable().optional(),
+  note: z.string().trim().max(2000).nullable().optional(),
+  delivered_by: z.string().trim().max(160).nullable().optional(),
+  delivered_on: isoDate.nullable().optional(),
+  delivered_at: z.string().datetime().nullable().optional(),
+  pickup_on: isoDate.nullable().optional(),
+  pickup_at: z.string().datetime().nullable().optional(),
+  picked_up_by: z.enum(['patient', 'caregiver', 'home_delivery', 'other']).nullable().optional(),
+  pharmacy: z.string().trim().max(160).nullable().optional(),
+  purchased_on: isoDate.nullable().optional(),
+  quantity: z.number().positive().max(99999999.99).nullable().optional(),
   confirm_out_of_stock: z.boolean().optional(),
 }).strict();
 
@@ -95,11 +117,10 @@ export const cycleCreateInput = z.object({
 
 /**
  * Cierre de un ciclo cuyo medicamento NO salió de la farmacia: el paciente lo
- * compró en otro lado. Registra esa compra, cierra el ciclo con el resultado
- * elegido y, si el paciente tiene su medicamento, extiende la cobertura.
+ * compró en otro lado (Compra Externa). Registra esa compra, cierra el ciclo
+ * como entregado y extiende la cobertura.
  */
 export const cycleCloseExternalInput = z.object({
-  outcome: z.enum(['delivered', 'not_picked_up']),
   quantity: z.coerce.number().positive().max(99999999.999),
   purchased_on: isoDate,
   place: z.string().trim().max(160).nullable().optional(),

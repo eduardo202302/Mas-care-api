@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { Prisma } from '@prisma/client';
 import type { Role as DbRole } from '@prisma/client';
 import type { z } from 'zod';
-import { puede, type Action } from '../../domain/permissions.js';
+import { extraPermissions, puede, type Action } from '../../domain/permissions.js';
 import { normalizeGrants, type Grant, type MenuRow } from '../../domain/menu-tree.js';
 import { derivePermissions, hasViewableScreen } from '../../domain/screen-permissions.js';
 import { ApiError } from '../../infra/errors.js';
@@ -115,7 +115,7 @@ rolesRouter.post('/', validateBody(roleCreate), async (req, res) => {
   const { grants, unknown } = normalizeGrants(input.items, catalog);
   if (unknown.length) throw invalidMenu();
   if (!hasViewableScreen(grants, catalog)) throw screenRequired();
-  const permissions = derivePermissions(grants, catalog);
+  const permissions = [...new Set([...derivePermissions(grants, catalog), ...(input.extraPermissions ?? [])])];
   assertCanGrant(tenant, permissions, input.allBranches);
   const dto = await withTenant(tenant.organizationId, async (tx) => {
     const role = await tx.role.create({
@@ -145,18 +145,26 @@ rolesRouter.patch('/:id', validateParams(roleParams), validateBody(rolePatch), a
   if (normalized?.unknown.length) throw invalidMenu();
   if (normalized && !hasViewableScreen(normalized.grants, catalog)) throw screenRequired();
   const derived = normalized ? derivePermissions(normalized.grants, catalog) : undefined;
+  const isExtra = (action: string) => (extraPermissions as readonly string[]).includes(action);
   const dto = await withTenant(tenant.organizationId, async (tx) => {
     const current = await tx.role.findFirst({ where: { id } });
     if (!current) throw new ApiError(404, 'NOT_FOUND', 'Role not found');
     if (isMasterRole(current)) {
       if (input.name !== undefined && input.name !== current.name) throw masterLocked('name');
       if (input.isActive !== undefined && input.isActive !== current.isActive) throw masterLocked('isActive');
-      for (const field of ['allBranches', 'items'] as const) {
+      for (const field of ['allBranches', 'items', 'extraPermissions'] as const) {
         if (input[field] !== undefined) throw masterLocked(field);
       }
     } else {
-      assertCanGrant(tenant, derived, input.allBranches);
+      assertCanGrant(tenant, [...(derived ?? []), ...(input.extraPermissions ?? [])], input.allBranches);
     }
+    // Extras keep their own value when the request does not mention them; the screens' derived ones are replaced.
+    const permissions = derived || input.extraPermissions
+      ? [...new Set([
+        ...(derived ?? current.permissions.filter((action) => !isExtra(action))),
+        ...(input.extraPermissions ?? current.permissions.filter(isExtra)),
+      ])]
+      : undefined;
     const memberCount = await countMembers(tx, tenant.organizationId, id);
     if (input.isActive === false && memberCount > 0) {
       throw new ApiError(409, 'ROLE_IN_USE', 'No puedes desactivar un rol con usuarios asignados.', { isActive: 'Reasigna sus usuarios primero.' });
@@ -164,7 +172,7 @@ rolesRouter.patch('/:id', validateParams(roleParams), validateBody(rolePatch), a
     const data: Prisma.RoleUncheckedUpdateInput = {
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.description !== undefined ? { description: input.description } : {}),
-      ...(derived ? { permissions: derived } : {}),
+      ...(permissions ? { permissions } : {}),
       ...(input.allBranches !== undefined ? { allBranches: input.allBranches } : {}),
       ...(input.isActive !== undefined ? { isActive: input.isActive } : {}),
     };

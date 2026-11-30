@@ -5,10 +5,12 @@ import { ApiError } from '../../infra/errors.js';
 import { paginate } from '../../infra/pagination.js';
 import { auth } from '../../infra/auth.js';
 import { prisma, withTenant } from '../../infra/prisma.js';
+import { accentInsensitiveIds, idMatchWhere } from '../../lib/search.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { record } from '../audit/record.js';
 import { userCreate, userListQuery, userParams, userPatch } from '../../schemas/user.js';
 import { createPin, decryptPin } from '../../infra/pin-crypto.js';
+import { invalidateTenantAccess } from '../../infra/tenant.js';
 import { assertCanAssignRole, countMasterHolders, isMasterRole, resolveAssignableRole, roleAllBranches, rolePermissions } from '../roles/system-roles.js';
 
 export const usersRouter = Router();
@@ -132,21 +134,18 @@ usersRouter.get('/', async (req, res, next) => {
     if (!puede(tenant.permissions, 'patients:read')) throw new ApiError(403, 'FORBIDDEN', 'Insufficient permissions');
     const query = userListQuery.parse(req.query);
     const users = await withTenant(tenant.organizationId, async (tx) => {
+      const userIds = query.q ? await accentInsensitiveIds(tx, 'user', ['name', 'email', 'username'], query.q) : [];
       const where: Prisma.MemberWhereInput = {
         organizationId: tenant.organizationId,
         ...(query.status === 'all' ? {} : { isActive: query.status === 'active' }),
-        ...(query.q ? { user: { is: { OR: [
-          { name: { contains: query.q, mode: 'insensitive' } },
-          { email: { contains: query.q, mode: 'insensitive' } },
-          { username: { contains: query.q, mode: 'insensitive' } },
-        ] } } } : {}),
+        ...(query.q ? { user: { is: await idMatchWhere(tx, 'user', userIds, query.q) } } : {}),
       };
       const result = await paginate(query, (args) => tx.member.findMany({
         where,
         select: {
           id: true,
           roleId: true,
-          roleRef: { select: { name: true, isActive: true } },
+          roleRef: { select: { key: true, name: true, isActive: true, allBranches: true } },
           isActive: true,
           createdAt: true,
           user: {
@@ -175,6 +174,7 @@ usersRouter.get('/', async (req, res, next) => {
         roleId,
         roleName: roleRef?.name ?? null,
         roleActive: roleRef?.isActive ?? null,
+        allBranches: roleRef ? roleRef.key === 'master' || roleRef.allBranches : false,
         isActive,
         memberSince: createdAt,
         branches: user.branchMemberships.map(({ branch }) => branch),
@@ -353,6 +353,7 @@ usersRouter.patch('/:id', async (req, res, next) => {
         subjectId: id,
       });
     });
+    invalidateTenantAccess(tenant.organizationId, id);
 
     if (
       input.name !== undefined ||
@@ -496,6 +497,7 @@ usersRouter.delete('/:id/permanent', async (req, res, next) => {
         throw error;
       }
     });
+    invalidateTenantAccess(tenant.organizationId, id);
     res.status(204).end();
   } catch (error) { next(error); }
 });

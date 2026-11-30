@@ -129,6 +129,41 @@ export function lastDoseOffsetDays(quantity: DecimalLike, dosePerIntake: Decimal
   return doses < 1 ? 0 : Math.floor((doses - 1) / intakes + 1e-9);
 }
 
+/** El tratamiento ya tiene cobertura hasta su fecha de fin: no necesita más reposiciones. */
+export function coverageReachesEndDate(endDate?: Date | null, coverageEndOn?: Date | null): boolean {
+  if (!endDate || !coverageEndOn) return false;
+  return toDateOnly(coverageEndOn).getTime() >= toDateOnly(endDate).getTime();
+}
+
+/**
+ * First day the delivered quantity starts to be consumed. A delivery that
+ * arrives before the previous coverage ends first uses up what is left, so the
+ * new quantity starts the day after the previous end; otherwise it starts on
+ * the delivery day.
+ */
+export function supplyStartDate(deliveredOn: Date, previousCoverageEndOn?: Date | null): Date {
+  const delivered = toDateOnly(deliveredOn);
+  if (!previousCoverageEndOn) return delivered;
+  const afterPrevious = addDays(toDateOnly(previousCoverageEndOn), 1);
+  return afterPrevious.getTime() > delivered.getTime() ? afterPrevious : delivered;
+}
+
+/** Coverage end after chaining deliveries oldest-first, carrying over the leftover of each early refill. */
+export function coverageEndFromDeliveries(
+  deliveries: { deliveredOn: Date; quantity: DecimalLike }[],
+  dosePerIntake: DecimalLike,
+  intakesPerDay: DecimalLike,
+): Date | null {
+  let end: Date | null = null;
+  for (const delivery of [...deliveries].sort((a, b) => a.deliveredOn.getTime() - b.deliveredOn.getTime())) {
+    end = addDays(
+      supplyStartDate(delivery.deliveredOn, end),
+      lastDoseOffsetDays(delivery.quantity, dosePerIntake, intakesPerDay),
+    );
+  }
+  return end;
+}
+
 /**
  * Calculates the stored coverage end date: the day of the last dose the
  * quantity covers.
@@ -145,6 +180,8 @@ export function calculateCoverageEndOn(input: {
   intakesPerDay: DecimalLike;
   lastDeliveryOn?: Date | null;
   lastDeliveryQuantity?: DecimalLike | null;
+  /** Fin de cobertura vigente antes de esta entrega: si aún no termina, lo que sobra se suma. */
+  previousCoverageEndOn?: Date | null;
   coverageEndOn?: Date | null;
   coverageManuallyAdjusted?: boolean;
 }): Date {
@@ -152,7 +189,9 @@ export function calculateCoverageEndOn(input: {
     return toDateOnly(input.coverageEndOn);
   }
   const hasDelivery = input.lastDeliveryOn != null;
-  const baseDate = hasDelivery ? input.lastDeliveryOn! : input.startDate;
+  const baseDate = hasDelivery
+    ? supplyStartDate(input.lastDeliveryOn!, input.previousCoverageEndOn)
+    : input.startDate;
   const quantity = hasDelivery && input.lastDeliveryQuantity != null
     ? input.lastDeliveryQuantity
     : input.quantityPerCycle;
