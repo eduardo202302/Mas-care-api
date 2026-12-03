@@ -61,6 +61,7 @@ import {
 } from '../../schemas/dose.js';
 import { assertNotCancelled } from '../pipelines/cancelledStage.js';
 import { deriveFollowUpState, recordStatusEvent } from '../cycles/followUp.js';
+import { settleCycleTasks } from '../tasks/cycleTasks.js';
 import { medicationOptionRows } from '../../schemas/medication.js';
 import { externalPurchaseInput } from '../../schemas/external-purchase.js';
 import { inventoryAdjustInput, inventoryEntriesQuery, inventoryThresholdInput } from '../../schemas/inventory.js';
@@ -749,7 +750,12 @@ treatmentsRouter.get('/:id', validateParams(treatmentParams), async (req, res) =
     if (!treatment) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found');
     const settings = await settingFor(tx, tenant.organizationId);
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.read', subjectId: id });
-    return present(treatment, await openCycleFor(tx, id), settings);
+    const created = await tx.activity.findFirst({
+      where: { treatmentId: id, type: 'treatment_created' },
+      select: { authorId: true },
+      orderBy: { occurredAt: 'asc' },
+    });
+    return { ...present(treatment, await openCycleFor(tx, id), settings), created_by_user_id: created?.authorId ?? null };
   });
   res.json(result);
 });
@@ -972,7 +978,7 @@ treatmentsRouter.post('/:id/resume', validateParams(treatmentParams), async (req
 
 /**
  * Borrado definitivo. Ciclos de reposición, entregas, horarios y registros de dosis, compras externas,
- * movimientos de inventario, actividades, traslados y adjuntos se van con el tratamiento; tareas, incidentes
+ * movimientos de inventario, actividades, traslados y adjuntos se van con el tratamiento; tareas
  * y avisos solo pierden la referencia. Si algo más lo referencia con restricción, responde 409.
  */
 treatmentsRouter.delete('/:id/permanent', validateParams(treatmentParams), async (req, res) => {
@@ -1345,6 +1351,7 @@ export async function deliverCore(
       // Any cycle change bumps version so stale board clients get a 409.
       data: { status: 'delivered', closedAt: new Date(), version: { increment: 1 } },
     });
+    await settleCycleTasks(tx, tenant, open.id, 'delivered');
     let updated = await tx.treatment.update({
       where: { organizationId_id: { organizationId: tenant.organizationId, id } },
       data: {
@@ -1628,36 +1635,66 @@ export async function applyDoseScheduleVersion(
     const current = await activeDoseSchedule(tx, id);
     const isChange = Boolean(current);
     const effectiveFrom = dateOnly(input.effective_from);
-    if (current && effectiveFrom.getTime() <= toDateOnly(current.effectiveFrom).getTime()) {
+    const documentPath = options.documentPath ?? null;
+    const scheduleFields = {
+      dosePerIntake: input.dose_per_intake,
+      times: input.times,
+      frequencyType: input.frequency_type,
+      intervalHours: input.interval_hours ?? null,
+      anchorAt: input.anchor_at ? new Date(input.anchor_at) : null,
+      weekdays: input.weekdays,
+      monthdays: input.monthdays,
+      reason: input.reason ?? null,
+      authorizedBy: input.authorized_by ?? null,
+      authorizationNote: input.authorization_note ?? null,
+    };
+    // Las versiones que empiezan en esa fecha o después y todavía no tienen historial (empiezan hoy o más adelante)
+    // se reemplazan por la nueva: así se puede cambiar desde hoy, o mover un cambio ya programado, sin bloqueos.
+    const settings = await settingFor(tx, tenant.organizationId);
+    const todayLocal = new Date(`${localDateString(new Date(), settings.timezone)}T00:00:00.000Z`);
+    const versions = await tx.doseSchedule.findMany({ where: { treatmentId: id }, orderBy: { effectiveFrom: 'asc' } });
+    const superseded = versions.filter((version) => toDateOnly(version.effectiveFrom).getTime() >= effectiveFrom.getTime());
+    const rewritesHistory = superseded.some((version) => toDateOnly(version.effectiveFrom).getTime() < todayLocal.getTime())
+      || (superseded.length > 0 && effectiveFrom.getTime() < todayLocal.getTime());
+    if (rewritesHistory) {
       throw new ApiError(400, 'INVALID_DATE', 'effective_from debe ser posterior al inicio de la versión activa');
     }
-    const documentPath = options.documentPath ?? null;
-    if (current) {
-      await tx.doseSchedule.update({
-        where: { organizationId_id: { organizationId: tenant.organizationId, id: current.id } },
-        data: { effectiveTo: subtractDays(effectiveFrom, 1) },
+    let created;
+    if (superseded.length) {
+      const [first, ...rest] = superseded as [typeof superseded[number], ...typeof superseded];
+      // Las tomas sin registrar de la versión que se reemplaza se descartan; el trabajo de generación las vuelve a crear con el horario nuevo.
+      await tx.doseLog.deleteMany({ where: { doseScheduleId: first.id, status: 'scheduled' } });
+      if (rest.length) await tx.doseSchedule.deleteMany({ where: { id: { in: rest.map((version) => version.id) } } });
+      const before = versions.filter((version) => toDateOnly(version.effectiveFrom).getTime() < effectiveFrom.getTime()).at(-1);
+      if (before) {
+        await tx.doseSchedule.update({
+          where: { organizationId_id: { organizationId: tenant.organizationId, id: before.id } },
+          data: { effectiveTo: subtractDays(effectiveFrom, 1) },
+        });
+      }
+      created = await tx.doseSchedule.update({
+        where: { organizationId_id: { organizationId: tenant.organizationId, id: first.id } },
+        data: { ...scheduleFields, effectiveFrom, effectiveTo: null, ...(documentPath ? { authorizationDocumentPath: documentPath } : {}) },
+      });
+    } else {
+      if (current) {
+        await tx.doseSchedule.update({
+          where: { organizationId_id: { organizationId: tenant.organizationId, id: current.id } },
+          data: { effectiveTo: subtractDays(effectiveFrom, 1) },
+        });
+      }
+      created = await tx.doseSchedule.create({
+        data: {
+          organizationId: tenant.organizationId,
+          treatmentId: id,
+          ...scheduleFields,
+          effectiveFrom,
+          effectiveTo: null,
+          authorizationDocumentPath: documentPath,
+          createdBy: tenant.userId,
+        } as Prisma.DoseScheduleUncheckedCreateInput,
       });
     }
-    const created = await tx.doseSchedule.create({
-      data: {
-        organizationId: tenant.organizationId,
-        treatmentId: id,
-        dosePerIntake: input.dose_per_intake,
-        times: input.times,
-        frequencyType: input.frequency_type,
-        intervalHours: input.interval_hours ?? null,
-        anchorAt: input.anchor_at ? new Date(input.anchor_at) : null,
-        weekdays: input.weekdays,
-        monthdays: input.monthdays,
-        effectiveFrom,
-        effectiveTo: null,
-        reason: input.reason ?? null,
-        authorizedBy: input.authorized_by ?? null,
-        authorizationNote: input.authorization_note ?? null,
-        authorizationDocumentPath: documentPath,
-        createdBy: tenant.userId,
-      } as Prisma.DoseScheduleUncheckedCreateInput,
-    });
     // El horario real manda sobre la cobertura calculada: si el ritmo de
     // consumo cambia, el fin de cobertura (y el próximo aviso de reposición)
     // se recalculan de inmediato, igual que cuando llega una entrega.
@@ -1773,8 +1810,9 @@ export async function applyPendingDoseSchedule(
  * needs no authorization. Changing an already-active schedule (a real dose
  * or time-of-day change, not the initial setup) requires authorized_by +
  * authorization_note, and closes the previous version the day before the
- * new one starts - it is never edited in place, so past DoseLog rows keep
- * pointing at the version that was active when they were generated.
+ * new one starts, so past DoseLog rows keep pointing at the version that was
+ * active when they were generated. Versions that start today or later have no
+ * history yet, so a change from that date replaces them instead.
  */
 treatmentsRouter.post('/:id/dose-schedules', validateParams(treatmentParams), authorizationDocumentUpload, async (req, res) => {
   const tenant = req.tenant!;

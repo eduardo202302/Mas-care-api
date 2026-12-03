@@ -14,7 +14,7 @@ export type FixtureRole = {
   menu: { keys: readonly string[]; canCreate: boolean; canEdit: boolean; canDelete: boolean };
 };
 
-const commonMenu = ['inicio', 'tablero', 'incidencias', 'avisos', 'tareas', 'pacientes', 'tratamientos', 'medicamentos', 'ajustes', 'sucursales', 'usuarios', 'plantillas', 'umbrales', 'existencias', 'medicos', 'especialidades', 'centros_medicos', 'condiciones_salud'];
+const commonMenu = ['inicio', 'tablero', 'avisos', 'tareas', 'pacientes', 'tratamientos', 'medicamentos', 'ajustes', 'sucursales', 'usuarios', 'plantillas', 'umbrales', 'existencias', 'medicos', 'especialidades', 'centros_medicos', 'condiciones_salud'];
 
 export const fixtureRoles: readonly FixtureRole[] = [
   {
@@ -26,7 +26,6 @@ export const fixtureRoles: readonly FixtureRole[] = [
       'medications:read', 'medications:write', 'treatments:read', 'treatments:write', 'treatments:manage',
       'dashboard:read', 'tasks:read', 'tasks:write', 'templates:read', 'templates:write',
       'audit:read', 'cycle:move', 'cycle:edit-date', 'stock:mark',
-      'incident:create', 'incident:move', 'incident:resolve',
       'outbox:view', 'outbox:retry', 'inbound:assign', 'patient:transfer',
       'doctors:read', 'doctors:write', 'specialties:read', 'specialties:write',
       'medical-centers:read', 'medical-centers:write', 'health-conditions:read', 'health-conditions:write',
@@ -41,7 +40,7 @@ export const fixtureRoles: readonly FixtureRole[] = [
     permissions: [
       'branches:read', 'patients:read', 'patients:write', 'medications:read',
       'treatments:read', 'treatments:write', 'dashboard:read', 'tasks:read', 'tasks:write', 'templates:read',
-      'cycle:move', 'stock:mark', 'incident:create', 'incident:move',
+      'cycle:move', 'stock:mark',
       'inbound:assign',
       'doctors:read', 'specialties:read', 'medical-centers:read', 'health-conditions:read',
       'dose:log', 'inventory:purchase',

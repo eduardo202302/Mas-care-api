@@ -147,7 +147,7 @@ noResponseRouter.get('/', validateQuery(reportBaseQuery), async (req, res) => {
     const patientById = new Map(patients.map((p) => [p.id, p]));
 
     const openTasks = pageIds.length
-      ? await tx.task.findMany({ where: { patientId: { in: pageIds }, status: { in: ['open', 'in_progress'] } }, select: { patientId: true } })
+      ? await tx.task.findMany({ where: { patientId: { in: pageIds }, status: { in: ['open', 'in_progress', 'paused'] } }, select: { patientId: true } })
       : [];
     const hasOpenTask = new Set(openTasks.map((t) => t.patientId));
 

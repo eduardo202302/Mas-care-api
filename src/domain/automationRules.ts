@@ -4,10 +4,10 @@
  * must also be on for any of them to run.
  *
  * No rule here sends anything to a patient. They create internal work
- * (tasks, incidents, history). Where the work is a patient reminder, a patient
+ * (tasks, history). Where the work is a patient reminder, a patient
  * without current reminder consent only ever gets a *call* task.
  */
-export const automationRuleKeys = ['cycle_delivered', 'treatment_created', 'cycle_due_soon', 'cycle_no_response'] as const;
+export const automationRuleKeys = ['cycle_delivered', 'treatment_created', 'cycle_due_soon'] as const;
 export type AutomationRuleKey = (typeof automationRuleKeys)[number];
 
 export const automationRuleCatalog: Record<AutomationRuleKey, { label: string; description: string; defaults: Record<string, number> }> = {
@@ -25,11 +25,6 @@ export const automationRuleCatalog: Record<AutomationRuleKey, { label: string; d
     label: 'Ciclo en «Vence pronto»',
     description: 'Crea un recordatorio cuando un ciclo abierto entra en el umbral de «Vence pronto».',
     defaults: {},
-  },
-  cycle_no_response: {
-    label: 'Sin respuesta',
-    description: 'Crea una incidencia «Sin respuesta» cuando un ciclo avisado lleva X días sin respuesta.',
-    defaults: { days: 3 },
   },
 };
 

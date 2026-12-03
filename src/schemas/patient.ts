@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { pagingFields } from '../infra/pagination.js';
 
-export const contactChannel = z.enum(['whatsapp', 'call', 'sms', 'telegram']);
+export const contactChannel = z.enum(['whatsapp', 'call', 'sms', 'telegram', 'email']);
 const optionalText = (max: number) => z.string().trim().max(max).nullable().optional();
 // Passthrough: new address fields are accepted without a schema change or migration.
 const patientAddressDetails = z.object({
@@ -21,7 +21,7 @@ const patientFields = {
   phoneHasWhatsapp: z.boolean().optional(),
   email: z.string().trim().email().max(254).nullable().optional(),
   addressDetails: patientAddressDetails.nullable().optional(),
-  preferredChannel: contactChannel.optional(),
+  preferredChannel: contactChannel.nullable().optional(),
   careNotes: z.string().trim().max(5000).nullable().optional(),
   responsibleUserId: z.string().min(1).nullable().optional(),
   customValues: z.record(z.string(), z.unknown()).optional(),

@@ -421,7 +421,6 @@ async function countAuthoredRecords(tx: Prisma.TransactionClient, userId: string
     tx.patientConsent.count({ where: { recordedBy: userId } }),
     tx.patientCondition.count({ where: { recordedBy: userId } }),
     tx.medicationStockMark.count({ where: { reviewedBy: userId } }),
-    tx.incident.count({ where: { createdBy: userId } }),
     tx.delivery.count({ where: { deliveredBy: userId } }),
     tx.doseSchedule.count({ where: { createdBy: userId } }),
     tx.externalPurchase.count({ where: { recordedBy: userId } }),
@@ -432,7 +431,7 @@ async function countAuthoredRecords(tx: Prisma.TransactionClient, userId: string
   ]);
   const labels: [string, string][] = [
     ['paciente', 'pacientes'], ['consentimiento', 'consentimientos'], ['condición', 'condiciones'],
-    ['revisión de stock', 'revisiones de stock'], ['incidencia', 'incidencias'], ['entrega', 'entregas'],
+    ['revisión de stock', 'revisiones de stock'], ['entrega', 'entregas'],
     ['plan de dosis', 'planes de dosis'], ['compra externa', 'compras externas'],
     ['movimiento de inventario', 'movimientos de inventario'], ['traspaso', 'traspasos'],
     ['actividad', 'actividades'], ['importación', 'importaciones'],

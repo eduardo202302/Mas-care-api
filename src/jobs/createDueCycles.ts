@@ -13,8 +13,8 @@ const DAY_MS = 86_400_000;
  * Crea en "Creado" la reposición de cada tratamiento cuando llega su fecha de
  * aviso: fin de cobertura menos los «Días de Aviso de Reposición» del propio
  * tratamiento (o los de Parámetros de Tiempo si no tiene). La fecha de venta de
- * la reposición es el fin de cobertura. Una reposición ya creada para esa fecha
- * (abierta, entregada o cancelada) no se vuelve a crear, así que cancelarla no
+ * la reposición es el día en que se crea. Una reposición ya creada para esa fecha
+ * de aviso (abierta, no entregada o cancelada) no se vuelve a crear, así que cancelarla no
  * la resucita al día siguiente (la entregada no cuenta: es la que originó la cobertura).
  */
 export async function createDueCycles(options: { now?: Date; organizationId?: string; treatmentId?: string } = {}): Promise<CreateDueCyclesSummary> {
@@ -54,10 +54,16 @@ export async function createDueCycles(options: { now?: Date; organizationId?: st
           if (treatment.endDate && treatment.endDate.getTime() <= coverageEndOn.getTime()) continue;
           const existing = await tx.refillCycle.findFirst({
             // Una reposición entregada es la que produjo esta cobertura; no cuenta como la siguiente.
-            where: { treatmentId: treatment.id, OR: [{ closedAt: null }, { expectedOn: coverageEndOn, status: { not: 'delivered' } }] },
+            where: { treatmentId: treatment.id, OR: [{ closedAt: null }, { suggestedNoticeOn, status: { not: 'delivered' } }] },
             select: { id: true },
           });
           if (existing) continue;
+          // Las canceladas y de compra externa ya pasaron al histórico: tampoco se recrean para la misma fecha de aviso.
+          const archived = await tx.refillCycleH.findFirst({
+            where: { treatmentId: treatment.id, suggestedNoticeOn, status: { not: 'delivered' } },
+            select: { id: true },
+          });
+          if (archived) continue;
           const cycle = await tx.refillCycle.create({
             data: {
               organizationId,
@@ -65,7 +71,7 @@ export async function createDueCycles(options: { now?: Date; organizationId?: st
               branchId: treatment.branchId,
               status: 'to_notify',
               stageId,
-              expectedOn: coverageEndOn,
+              expectedOn: today,
               expectedQuantity: treatment.deliveredQuantity ?? treatment.quantityPerCycle,
               suggestedNoticeOn,
             },

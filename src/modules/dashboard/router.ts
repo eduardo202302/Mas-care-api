@@ -208,20 +208,10 @@ dashboardRouter.get('/', validateQuery(dashboardQuery), async (req, res) => {
   res.json(result);
 });
 
-/**
- * "Open" incidents are every status except `resolved` (`new`, `in_progress`).
- * This mirrors how src/modules/incidents/router.ts itself treats `resolved`
- * as the only closed/terminal state (e.g. `INCIDENT_CLOSED` guards keyed off
- * `status === 'resolved'`), so "open" here means "not yet resolved" rather
- * than hand-picking a subset of non-resolved statuses.
- */
-const OPEN_INCIDENT_STATUSES: Array<'new' | 'in_progress'> = ['new', 'in_progress'];
-
 type ConsolidatedBranchRow = DashboardCounts & {
   branch_id: string;
   name: string;
   label_color: string;
-  open_incidents: number;
   failed_messages: number;
   stock_check_age_days: number | null;
 };
@@ -230,14 +220,12 @@ async function extraBranchMetrics(
   tx: Tx,
   branchId: string,
   today: Date,
-): Promise<{ open_incidents: number; failed_messages: number; stock_check_age_days: number | null }> {
-  const [openIncidents, failedMessages, latestStockMark] = await Promise.all([
-    tx.incident.count({ where: { branchId, status: { in: OPEN_INCIDENT_STATUSES } } }),
+): Promise<{ failed_messages: number; stock_check_age_days: number | null }> {
+  const [failedMessages, latestStockMark] = await Promise.all([
     tx.outboxMessage.count({ where: { branchId, status: 'failed' } }),
     tx.medicationStockMark.findFirst({ where: { branchId }, orderBy: { reviewedAt: 'desc' }, select: { reviewedAt: true } }),
   ]);
   return {
-    open_incidents: openIncidents,
     failed_messages: failedMessages,
     // No stock mark ever recorded for this branch -> null (no age to report),
     // rather than 0 (which would misleadingly read as "checked today").
@@ -283,7 +271,6 @@ dashboardRouter.get('/consolidated', validateQuery(dashboardConsolidatedQuery), 
     const countsTotal = sumDashboardCountRows(branchRows);
     const total = {
       ...countsTotal,
-      open_incidents: branchRows.reduce((sum, row) => sum + row.open_incidents, 0),
       failed_messages: branchRows.reduce((sum, row) => sum + row.failed_messages, 0),
       // stock_check_age_days has no sensible TOTAL (ages from different
       // branches are not additive), so it is simply omitted from `total`.

@@ -1,6 +1,6 @@
 # MAS CARE API
 
-API multiempresa para farmacias: Node.js 22, Express, TypeScript, Prisma, PostgreSQL 16 y Better Auth. La Fase 1.1 incorpora pacientes completos, cuidadores, historial y consentimientos, catálogo de medicamentos y vistas guardadas. La Fase 1.2 añade tratamientos, ciclos de reposición, entregas y cobertura derivada al leer. La Fase 1.3 añade el panel del día, tareas, plantillas de aviso con enlace `wa.me`, registro manual de avisos e importación CSV de pacientes. Después se añadieron tablero Kanban, incidencias, traspasos, informes, etapas configurables, propiedades personalizadas, importación y exportación, y reglas de automatización (ver [Ampliaciones recientes](#ampliaciones-recientes)). **No envía mensajes reales a pacientes.** Las tareas en segundo plano corren en un proceso aparte, el worker (ver [Worker](#worker-fase-3-en-curso)).
+API multiempresa para farmacias: Node.js 22, Express, TypeScript, Prisma, PostgreSQL 16 y Better Auth. La Fase 1.1 incorpora pacientes completos, cuidadores, historial y consentimientos, catálogo de medicamentos y vistas guardadas. La Fase 1.2 añade tratamientos, ciclos de reposición, entregas y cobertura derivada al leer. La Fase 1.3 añade el panel del día, tareas, plantillas de aviso con enlace `wa.me`, registro manual de avisos e importación CSV de pacientes. Después se añadieron tablero Kanban, traspasos, informes, etapas configurables, propiedades personalizadas, importación y exportación, y reglas de automatización (ver [Ampliaciones recientes](#ampliaciones-recientes)). **No envía mensajes reales a pacientes.** Las tareas en segundo plano corren en un proceso aparte, el worker (ver [Worker](#worker-fase-3-en-curso)).
 
 ## Arranque
 
@@ -116,9 +116,9 @@ Solo se incluyen tratamientos `active`; los pausados y finalizados se excluyen d
 - `rolls back delivery, cycle and coverage writes when a later step fails` fuerza un fallo después de crear la entrega y comprueba que no queda entrega, ciclo cerrado, cobertura ni actividad a medias.
 - La prueba de aislamiento RLS incluye `tasks`, `message_templates` e `import_jobs`, además del aislamiento de API entre organizaciones.
 
-## Fase 2: tablero Kanban, existencias e incidencias
+## Fase 2: tablero Kanban y existencias
 
-Todo es manual: no hay worker, ni envío de mensajes, ni generación automática de incidencias por plazos. La única incidencia automática es la de `out_of_stock` al confirmar el paso a `prepared`.
+Todo es manual: no hay worker ni envío de mensajes. El módulo de incidencias que existió en esta fase se eliminó (migración `20261202100000_remove_incidents`).
 
 ### Endpoints
 
@@ -130,14 +130,12 @@ Filtros comunes de tablero y tabla (`boardFilterFields`): `branch_id`, `responsi
 - `POST /api/v1/cycles/:id/move`: mueve entre los cuatro estados operativos. Exige `expected_version`; devuelve `409 STALE_VERSION` con la tarjeta actual si otro usuario lo movió y `409 CYCLE_CLOSED` si el ciclo ya está cerrado. `delivered`, `not_picked_up` y `cancelled` no se alcanzan arrastrando (`400`).
 - `PATCH /api/v1/cycles/:id/expected-on`: cambia solo la fecha prevista. No modifica `coverage_end_on` ni el estado derivado; exige `expected_version` y escribe actividad.
 - `GET /api/v1/stock-marks?branch_id=&medication_id=` y `PUT /api/v1/branches/:branchId/stock-marks/:medicationId`: marca manual de existencias (`in_stock`, `low`, `out_of_stock`), con `reviewed_at` y `reviewed_by`; la escritura queda en `audit_log`.
-- `GET|POST /api/v1/incidents`, `GET|PATCH /api/v1/incidents/:id`, `POST /api/v1/incidents/:id/move` y `POST /api/v1/incidents/:id/resolve`. La resolución es obligatoria y solo se puede hacer por `/resolve`; `/move` a `resolved` devuelve `400`.
-- `GET /api/v1/patients/:id/incidents`: incidencias del paciente para la columna derecha de su ficha.
 
 ### Reglas de movimiento
 
 1. Solo se arrastran `to_notify → notified → confirmed → prepared`; avanzar, retroceder y saltar pasos está permitido.
 2. Mover a `notified` desde `to_notify` no envía nada: solo cambia el estado.
-3. Mover a `prepared` consulta la marca de existencias de esa sucursal y medicamento. `out_of_stock` sin `confirm_out_of_stock=true` responde `422 STOCK_OUT_OF_STOCK`; confirmado, mueve y crea una incidencia `out_of_stock` si no hay una abierta para el ciclo. `low` mueve con warning `STOCK_LOW`. Una marca con más de 7 días añade `STOCK_STALE`.
+3. Mover a `prepared` consulta la marca de existencias de esa sucursal y medicamento. `out_of_stock` sin `confirm_out_of_stock=true` responde `422 STOCK_OUT_OF_STOCK`; confirmado, mueve. `low` mueve con warning `STOCK_LOW`. Una marca con más de 7 días añade `STOCK_STALE`.
 4. Cada movimiento actualiza estado y posición, incrementa `version`, escribe una actividad `cycle_moved` con `{from, to}` enlazada al paciente y al tratamiento, y registra `audit_log`; todo en una transacción.
 5. `POST /treatments/:id/notice-logged` sigue registrando el aviso sin enviar nada; si el ciclo abierto está en `to_notify`, lo pasa a `notified` e incrementa `notice_attempts` en la misma transacción.
 
@@ -149,19 +147,17 @@ Filtros comunes de tablero y tabla (`boardFilterFields`): `branch_id`, `responsi
 
 | Acción | owner / admin | pharmacist | operator | read_only |
 | --- | --- | --- | --- | --- |
-| Leer tablero, tabla, existencias e incidencias | sí | sí | sí | sí |
+| Leer tablero, tabla y existencias | sí | sí | sí | sí |
 | `cycle:move` (mover tarjetas) | sí | sí | sí | no |
 | `cycle:edit-date` (fecha prevista) | sí | sí | no | no |
 | `stock:mark` (marcar existencias) | sí | sí | sí | no |
-| `incident:create` / `incident:move` | sí | sí | sí | no |
-| `incident:resolve` | sí | sí | no | no |
 | Marcar entregado (`POST /treatments/:id/deliver`) | sí | sí | sí | no |
 
-Además, los usuarios con filas en `branch_members` solo ven y mueven ciclos, existencias e incidencias de sus sucursales; `owner` y `admin` tienen vista global. Las acciones nuevas aparecen en `GET /api/v1/me` dentro de `permissions`.
+Además, los usuarios con filas en `branch_members` solo ven y mueven ciclos y existencias de sus sucursales; `owner` y `admin` tienen vista global. Las acciones nuevas aparecen en `GET /api/v1/me` dentro de `permissions`.
 
 ### Rendimiento
 
-Las migraciones añaden `(organization_id, branch_id, status, board_position)`, un índice parcial de ciclos abiertos por `expected_on` y un índice parcial de incidencias no resueltas. El seed `scripts/seed-perf.ts` crea 5.000 ciclos abiertos en 3 sucursales y `scripts/bench-board.ts` mide `GET /board` con y sin filtros y guarda el `EXPLAIN (ANALYZE, BUFFERS)` en `docs/phase2-performance.md`.
+Las migraciones añaden `(organization_id, branch_id, status, board_position)`, un índice parcial de ciclos abiertos por `expected_on`. El seed `scripts/seed-perf.ts` crea 5.000 ciclos abiertos en 3 sucursales y `scripts/bench-board.ts` mide `GET /board` con y sin filtros y guarda el `EXPLAIN (ANALYZE, BUFFERS)` en `docs/phase2-performance.md`.
 
 El detalle de migraciones, endpoints, ejemplo de respuesta, matriz de permisos y puerta de salida está en [`docs/phase2.md`](docs/phase2.md).
 
@@ -192,10 +188,9 @@ Todo lo de esta sección filtra por organización (RLS más extensión Prisma) y
 ### Automatizaciones
 
 - `GET /api/v1/automation/rules`, `PATCH /api/v1/automation/rules/:key` y `POST /api/v1/automation/rules/:key/enroll` (inscripción manual de un paciente, tratamiento o ciclo), `POST /api/v1/automation/run` (barrido manual de las reglas de tiempo). Requieren `automation:manage`, salvo la inscripción, que también acepta `treatments:write`.
-- Reglas: `cycle_delivered`, `treatment_created`, `cycle_due_soon` y `cycle_no_response`. Cada una se activa por separado y solo corre si el interruptor general (`automation_enabled`) está encendido; en modo prueba (`automation_dry_run`) no crea nada.
-- Ninguna regla contacta al paciente: crean tareas, incidencias y registros en el historial (actividad `automation` y fila en `automation_runs`). Los recordatorios y el seguimiento respetan el consentimiento: sin consentimiento vigente solo se crea una tarea de llamada.
+- Reglas: `cycle_delivered`, `treatment_created`, y `cycle_due_soon`. Cada una se activa por separado y solo corre si el interruptor general (`automation_enabled`) está encendido; en modo prueba (`automation_dry_run`) no crea nada.
+- Ninguna regla contacta al paciente: crean tareas y registros en el historial (actividad `automation` y fila en `automation_runs`). Los recordatorios y el seguimiento respetan el consentimiento: sin consentimiento vigente solo se crea una tarea de llamada.
 - La regla actúa como el último usuario que la activó. Las reglas de tiempo corren cada hora en el worker (trabajo `reglas-programadas`) y son idempotentes por ciclo.
-- En «Sin respuesta», `cycles.updated_at` hace de fecha de aviso; cualquier edición posterior reinicia el plazo.
 
 ### Propiedades personalizadas
 
@@ -215,7 +210,7 @@ Todo lo de esta sección filtra por organización (RLS más extensión Prisma) y
 
 Proceso aparte de la API, sin Docker ni Redis: `npm run worker` en desarrollo y `npm run build` seguido de `npm run start:worker` en un servidor. La cola vive en PostgreSQL con [pg-boss](https://github.com/timgit/pg-boss) (esquema `pgboss`, creado al arrancar). Usa `DIRECT_URL` (conexión directa, no pooler); la API sigue usando el rol restringido `DATABASE_URL`. Puedes ejecutar varias réplicas: cada trabajo programado se dispara una sola vez y cada mensaje lo toma un solo worker.
 
-Los avisos al paciente salen por **WhatsApp o por Telegram** (un bot por organización; el paciente vincula su chat con un enlace personal). Planifica avisos con una política pura (`src/domain/noticePolicy.ts`), los envía por WhatsApp (o con un proveedor falso en desarrollo), recibe y procesa las respuestas del paciente y crea incidencias y tareas cuando nadie responde. **Nada sale mientras el interruptor general siga apagado (valor por defecto) y, aun encendido, nada se envía en modo prueba.** Sin consentimiento de recordatorios nunca hay mensaje automático, y el texto libre del paciente no se interpreta ni se responde.
+Los avisos al paciente salen por **WhatsApp o por Telegram** (un bot por organización; el paciente vincula su chat con un enlace personal). Planifica avisos con una política pura (`src/domain/noticePolicy.ts`), los envía por WhatsApp (o con un proveedor falso en desarrollo), recibe y procesa las respuestas del paciente y crea tareas de llamada cuando nadie responde. **Nada sale mientras el interruptor general siga apagado (valor por defecto) y, aun encendido, nada se envía en modo prueba.** Sin consentimiento de recordatorios nunca hay mensaje automático, y el texto libre del paciente no se interpreta ni se responde.
 
 Endpoints: `/api/v1/outbox` (cola de envíos, cancelar y reintentar), `/api/v1/inbound/unassigned` y `/assign`, `/api/v1/patients/:id/messages`, `PATCH /api/v1/patients/:id/automation` y `/treatments/:id/automation` (pausas), `POST /api/v1/message-templates/:id/test-send`, `/api/v1/automation/whatsapp-account` (número de la organización, token cifrado), `/api/v1/automation/telegram-account` (bot de la organización), `POST /api/v1/patients/:id/telegram-link` y `GET|DELETE /api/v1/patients/:id/telegram` (vincular al paciente), kill-switch que cancela los pendientes, y `GET|POST /webhooks/whatsapp` y `POST /webhooks/telegram/:key`.
 

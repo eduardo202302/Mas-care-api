@@ -9,9 +9,8 @@ export const JOBS = {
   scheduledRules: 'reglas-programadas',
   processInbound: 'procesar-entrantes',
   generateDoseOccurrences: 'generar-dosis',
-  doseReminders: 'recordatorios-dosis',
-  inventoryAlerts: 'alertas-inventario',
   createDueCycles: 'crear-reposiciones',
+  archiveCycles: 'archivar-reposiciones',
 } as const;
 export type JobName = (typeof JOBS)[keyof typeof JOBS];
 

@@ -66,7 +66,8 @@ type PatientChange = { field: string; label: string; from: string | null; to: st
 const changeDate = (value: Date | null | undefined) => (value ? value.toISOString().slice(0, 10) : null);
 const changeText = (value: unknown) =>
   value === null || value === undefined || String(value).trim() === '' ? null : String(value);
-const preferredChannelLabels: Record<string, string> = { whatsapp: 'WhatsApp', call: 'Llamada', sms: 'SMS', telegram: 'Telegram' };
+const preferredChannelLabels: Record<string, string> = { whatsapp: 'WhatsApp', call: 'Llamada', sms: 'SMS', telegram: 'Telegram', email: 'Gmail' };
+const channelLabel = (value: string | null) => (value ? preferredChannelLabels[value] ?? value : null);
 
 async function branchLabelById(tx: Prisma.TransactionClient, id: string | null): Promise<string | null> {
   if (!id) return null;
@@ -100,9 +101,9 @@ async function patientChanges(
   push('email', 'Correo', changeText(before.email), changeText(after.email));
   push(
     'preferred_channel',
-    'Canal preferido',
-    preferredChannelLabels[before.preferredChannel] ?? before.preferredChannel,
-    preferredChannelLabels[after.preferredChannel] ?? after.preferredChannel,
+    'Canal de comunicación',
+    channelLabel(before.preferredChannel),
+    channelLabel(after.preferredChannel),
   );
   if (before.primaryBranchId !== after.primaryBranchId) {
     push('primary_branch_id', 'Sucursal', await branchLabelById(tx, before.primaryBranchId), await branchLabelById(tx, after.primaryBranchId));
@@ -336,7 +337,7 @@ patientsRouter.post('/:id/restore', validateParams(patientParams), async (req, r
 
 /**
  * Borrado definitivo. Cuidadores, consentimientos, médicos, condiciones, actividad, tareas y avisos
- * se van en cascada; los tratamientos, incidencias y traspasos (registros clínicos) lo bloquean.
+ * se van en cascada; los tratamientos y traspasos (registros clínicos) lo bloquean.
  */
 patientsRouter.delete('/:id/permanent', validateParams(patientParams), async (req, res) => {
   const tenant = req.tenant!;
@@ -346,14 +347,12 @@ patientsRouter.delete('/:id/permanent', validateParams(patientParams), async (re
     await withTenant(tenant.organizationId, async (tx) => {
       const existing = await findAccessiblePatient(tx, tenant, id);
       if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Patient not found');
-      const [treatments, incidents, transfers] = await Promise.all([
+      const [treatments, transfers] = await Promise.all([
         tx.treatment.count({ where: { patientId: id } }),
-        tx.incident.count({ where: { patientId: id } }),
         tx.patientTransfer.count({ where: { patientId: id } }),
       ]);
       const parts = [
         treatments ? `${treatments} ${treatments === 1 ? 'tratamiento' : 'tratamientos'}` : null,
-        incidents ? `${incidents} ${incidents === 1 ? 'incidencia' : 'incidencias'}` : null,
         transfers ? `${transfers} ${transfers === 1 ? 'traspaso' : 'traspasos'}` : null,
       ].filter((part): part is string => part !== null);
       if (parts.length) {
@@ -652,31 +651,6 @@ patientsRouter.patch('/:id/conditions/:conditionId', validateParams(patientCondi
   } catch (error) {
     next(error);
   }
-});
-
-patientsRouter.get('/:id/incidents', validateParams(patientParams), async (req, res) => {
-  const tenant = req.tenant!;
-  requirePermission(tenant.permissions, 'patients:read');
-  const { id } = res.locals.validatedParams as z.infer<typeof patientParams>;
-  const data = await withTenant(tenant.organizationId, async (tx) => {
-    if (!await findAccessiblePatient(tx, tenant, id)) throw new ApiError(404, 'NOT_FOUND', 'Patient not found');
-    const branchIds = await accessibleBranchIds(tx, tenant);
-    if (branchIds !== null && branchIds.length === 0) return [];
-    return tx.incident.findMany({
-      where: {
-        patientId: id,
-        ...(branchIds === null ? {} : { branchId: { in: branchIds } }),
-      },
-      orderBy: [{ status: 'asc' }, { boardPosition: 'asc' }, { createdAt: 'desc' }, { id: 'desc' }],
-      include: {
-        branch: { select: { id: true, name: true, labelColor: true } },
-        patient: { select: { id: true, fullName: true } },
-        assignee: { select: { id: true, name: true } },
-        creator: { select: { id: true, name: true } },
-      },
-    });
-  });
-  res.json({ data });
 });
 
 patientsRouter.get('/:id/activities', validateParams(patientParams), validateQuery(activityListQuery), async (req, res) => {

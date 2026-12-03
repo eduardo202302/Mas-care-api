@@ -2,9 +2,9 @@ import { z } from 'zod';
 import { pagingFields } from '../infra/pagination.js';
 
 export const taskTypes = ['call', 'renew_prescription', 'prepare_delivery', 'other'] as const;
-/** open = Pendiente, in_progress = En proceso, done = Terminada. */
-export const taskStatuses = ['open', 'in_progress', 'done', 'cancelled'] as const;
-export const activeTaskStatuses = ['open', 'in_progress'] as const;
+/** open = Pendiente, in_progress = En proceso, paused = En pausa, done = Completada, cancelled = Cancelada. */
+export const taskStatuses = ['open', 'in_progress', 'paused', 'done', 'cancelled'] as const;
+export const activeTaskStatuses = ['open', 'in_progress', 'paused'] as const;
 export const taskPriorities = ['low', 'medium', 'high', 'urgent'] as const;
 export const taskFilters = ['all', 'today', 'overdue', 'upcoming'] as const;
 
@@ -60,6 +60,7 @@ export const taskListQuery = z.object({
   branch_id: z.string().optional(),
   patient_id: z.string().optional(),
   treatment_id: z.string().optional(),
+  cycle_id: z.string().optional(),
   assigned_to: z.string().optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
   cursor: z.string().optional(),

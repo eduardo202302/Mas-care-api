@@ -24,8 +24,8 @@ Este documento resume cómo funciona el motor de avisos, cómo probarlo sin envi
         │ sin consentimiento,           │   outbox, notice,  │   WhatsApp ───►│ POST /webhooks/   │
         │ sin WhatsApp, agotados        │   ciclo, historial │   (Meta)       │ whatsapp          │
         ▼                               └─────────┬──────────┘                │ firma + guarda    │
- tarea de llamada /                               │                           └───────────────────┘
- incidencia patient_no_response                   ▼
+ tarea de llamada                               │                           └───────────────────┘
+ (sin respuesta a los avisos)                     ▼
                                            paciente recibe el aviso
 ```
 
@@ -44,7 +44,7 @@ Este documento resume cómo funciona el motor de avisos, cómo probarlo sin envi
    - Cualquier otro texto: se guarda, se marca la notice como `replied`, se detiene la cadena de recordatorios y se crea la tarea «Revisar respuesta».
    - Si el teléfono coincide con varios pacientes de la organización o con ninguno, la respuesta queda **sin asignar** (`GET /inbound/unassigned`, `POST /inbound/:id/assign`).
 
-**Agotar los intentos.** Tras el último aviso sin respuesta se espera `retry_after_hours` más y entonces se crea una tarea de llamada y una incidencia `patient_no_response` automática, una sola vez. La tarjeta «Sin respuesta» del panel cuenta estos ciclos.
+**Agotar los intentos.** Tras el último aviso sin respuesta se espera `retry_after_hours` más y entonces se crea una tarea de llamada («sin respuesta a los avisos»), una sola vez. La tarjeta «Sin respuesta» del panel cuenta estos ciclos.
 
 ## Trabajos del worker
 
@@ -54,7 +54,7 @@ Este documento resume cómo funciona el motor de avisos, cómo probarlo sin envi
 | `procesar-sin-respuesta` | cada 15 min | Lo mismo, limitado a ciclos con intentos agotados |
 | `enviar-aviso` | por mensaje | Reserva, revalida, envía y registra |
 | `procesar-entrantes` | cada minuto | Procesa las respuestas guardadas por el webhook |
-| `revisar-recetas` | diario | Incidencia `prescription_expired` y tarea `renew_prescription`, sin duplicados |
+| `revisar-recetas` | diario | Tarea `renew_prescription` para recetas vencidas, sin duplicados |
 | `reglas-programadas` | cada hora | Reglas «Vence pronto» y «Sin respuesta» de Ajustes → Automatización |
 | `limpieza-outbox` | semanal | Borra `dry_run`, cancelados y fallidos de más de 30 días sin notice |
 
@@ -161,7 +161,7 @@ Los avisos al paciente pueden salir por Telegram además de WhatsApp. El motor e
 | 5 | Sin consentimiento no hay mensaje automático | `plan-notices.test.ts`, `send-notice.test.ts` |
 | 6 | Un cambio entre planificar y enviar cancela | `send-notice.test.ts` (ciclo, pausa, consentimiento, interruptor) |
 | 7 | Webhook: firma, duplicados, botón, texto libre, BAJA | `whatsapp-provider.test.ts`, `whatsapp-inbound.test.ts` |
-| 8 | Agotar intentos crea tarea e incidencia una sola vez | `messaging-admin.test.ts` |
+| 8 | Agotar intentos crea una tarea de llamada una sola vez | `messaging-admin.test.ts` |
 | 9 | Una respuesta nunca se asigna a un paciente de otra organización | `whatsapp-inbound.test.ts` |
 | 10 | El kill-switch cancela los pendientes y el worker deja de planificar | `messaging-admin.test.ts` |
 | 11 | Fallo del proveedor: reintentos, `failed` visible y tarea | `send-notice.test.ts` |

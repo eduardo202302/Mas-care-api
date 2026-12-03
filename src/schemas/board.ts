@@ -21,6 +21,8 @@ export const boardFilterFields = {
   created_from: isoDate.optional(),
   created_to: isoDate.optional(),
   tz_offset: z.coerce.number().int().min(-840).max(840).optional(),
+  /** Solo las reposiciones creadas por ese usuario. */
+  created_by_user_id: z.string().min(1).optional(),
   closed_from: isoDate.optional(),
   closed_to: isoDate.optional(),
 };
@@ -176,5 +178,15 @@ export const cycleListQuery = z.object({
     .transform((value) => value.split(',').map((item) => item.trim()).filter(Boolean))
     .pipe(z.array(z.enum(refillCycleStatuses)).min(1).max(refillCycleStatuses.length))
     .optional(),
+  ...pagingFields,
+}).strict();
+
+/** Histórico de reposiciones (tablas `_h`): filtros simples y paginación. */
+export const cycleHistoryQuery = z.object({
+  q: z.string().trim().max(100).optional(),
+  branch_id: z.string().min(1).optional(),
+  stage: z.string().trim().max(60).optional(),
+  closed_from: isoDate.optional(),
+  closed_to: isoDate.optional(),
   ...pagingFields,
 }).strict();

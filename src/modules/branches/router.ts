@@ -95,14 +95,13 @@ branchesRouter.delete('/:id/permanent', validateParams(z.object({ id: z.string()
       await withTenant(t.organizationId, async (tx) => {
         const exists = await tx.branch.findFirst({ where: { organizationId: t.organizationId, ...await branchScope(tx, t), id: params.id } });
         if (!exists) throw new ApiError(404, 'NOT_FOUND', 'Branch not found');
-        const [patients, treatments, users, cycles, deliveries, transfers, incidents] = await Promise.all([
+        const [patients, treatments, users, cycles, deliveries, transfers] = await Promise.all([
           tx.patient.count({ where: { primaryBranchId: exists.id } }),
           tx.treatment.count({ where: { branchId: exists.id } }),
           tx.branchMember.count({ where: { branchId: exists.id } }),
           tx.refillCycle.count({ where: { branchId: exists.id } }),
           tx.delivery.count({ where: { branchId: exists.id } }),
           tx.patientTransfer.count({ where: { OR: [{ fromBranchId: exists.id }, { toBranchId: exists.id }] } }),
-          tx.incident.count({ where: { branchId: exists.id } }),
         ]);
         const plural = (n: number, one: string, many: string) => (n ? `${n} ${n === 1 ? one : many}` : null);
         const parts = [
@@ -112,7 +111,6 @@ branchesRouter.delete('/:id/permanent', validateParams(z.object({ id: z.string()
           plural(cycles, 'ciclo', 'ciclos'),
           plural(deliveries, 'entrega', 'entregas'),
           plural(transfers, 'traspaso', 'traspasos'),
-          plural(incidents, 'incidencia', 'incidencias'),
         ].filter((part): part is string => part !== null);
         if (parts.length) {
           throw new ApiError(409, 'BRANCH_IN_USE', `No se puede borrar: tiene registros relacionados (${parts.join(', ')}). Archívala o bórralos primero.`);

@@ -77,7 +77,6 @@ type CompanyRecord = Prisma.OrganizationGetPayload<{ select: typeof companySelec
 type CompanyDetailExtra = {
   patientCount: number;
   openCycleCount: number;
-  openIncidentCount: number;
   contacts: { id: string; fullName: string; email: string | null; phone: string | null }[];
 };
 
@@ -180,10 +179,9 @@ companiesRouter.get('/:id', async (req, res, next) => {
     const result = await withTenant(id, async (tx) => {
       const company = await tx.organization.findUnique({ where: { id }, select: companySelect });
       if (!company) return null;
-      const [patientCount, openCycleCount, openIncidentCount, contacts] = await Promise.all([
+      const [patientCount, openCycleCount, contacts] = await Promise.all([
         tx.patient.count({ where: { organizationId: id, archivedAt: null } }),
         tx.refillCycle.count({ where: { organizationId: id, closedAt: null } }),
-        tx.incident.count({ where: { organizationId: id, status: { not: 'resolved' } } }),
         tx.patient.findMany({
           where: { organizationId: id, archivedAt: null },
           orderBy: [{ createdAt: 'desc' }],
@@ -191,7 +189,7 @@ companiesRouter.get('/:id', async (req, res, next) => {
           select: { id: true, fullName: true, email: true, phone: true },
         }),
       ]);
-      return { company, patientCount, openCycleCount, openIncidentCount, contacts };
+      return { company, patientCount, openCycleCount, contacts };
     });
     if (!result) throw new ApiError(404, 'COMPANY_NOT_FOUND', 'Compañía no encontrada.');
     const { company, ...extra } = result;

@@ -1,6 +1,8 @@
-# Fase 2 · Tablero Kanban, existencias e incidencias
+# Fase 2 · Tablero Kanban y existencias
 
-Esta fase añade el backend del tablero de ciclos, la marca manual de existencias y las incidencias. No hay worker, ni envío real de mensajes, ni generación automática de incidencias por plazos. La única incidencia automática es la de `out_of_stock` al confirmar un movimiento a `prepared`.
+Esta fase añade el backend del tablero de ciclos y la marca manual de existencias. No hay worker ni envío real de mensajes.
+
+> El módulo de incidencias que esta fase introdujo (tabla `incidents`, endpoints `/api/v1/incidents`, permisos `incident:*`) se eliminó por completo en la migración `20261202100000_remove_incidents`; ya no forma parte de la API.
 
 ## Migraciones
 
@@ -22,38 +24,14 @@ Migración: `prisma/migrations/20261027010000_phase2_board_stock_incidents/migra
 - RLS habilitado y forzado con `organization_id = current_setting('app.organization_id', true)`.
 - Índices `(organization_id)` y `(organization_id, medication_id)`.
 
-### `incidents`
-
-| Columna | Tipo | Notas |
-| --- | --- | --- |
-| `id` | text | PK |
-| `organization_id` | text | NOT NULL |
-| `branch_id` | text | NOT NULL |
-| `patient_id` | text? | FK compuesta opcional |
-| `treatment_id` | text? | FK compuesta opcional |
-| `cycle_id` | text? | FK compuesta opcional |
-| `type` | `IncidentType` | `prescription_expired`, `out_of_stock`, `patient_no_response`, `patient_reported` |
-| `status` | `IncidentStatus` | `new`, `in_progress`, `resolved` |
-| `assigned_to` | text? | FK a `user(id)` |
-| `description` | text | NOT NULL |
-| `resolution` | text? | solo se llena al resolver |
-| `created_by` | text | FK a `user(id)` |
-| `resolved_at` | timestamp? | |
-| `board_position` | double? | orden manual |
-| `created_at`, `updated_at` | timestamp | |
-
-- Índice parcial de incidencias no resueltas: `(organization_id, branch_id, status) WHERE status <> 'resolved'`.
-- Índices de tablero `(organization_id, branch_id, status, board_position)`, paciente, tratamiento y asignado.
-- FKs compuestas a `branches`, `patients`, `treatments` y `refill_cycles`; RLS forzado.
-
 ### Cambios en tablas existentes
 
 - `refill_cycles.version` entero `NOT NULL DEFAULT 1`; se incrementa en cada cambio del ciclo.
 - `refill_cycles.notice_attempts` entero `NOT NULL DEFAULT 0`.
 - `refill_cycles.board_position` pasa a nullable: `NULL` significa “sin orden manual”.
-- `ActivityType` añade `cycle_moved` e `incident`.
+- `ActivityType` añade `cycle_moved`.
 - Índice `(organization_id, branch_id, status, board_position)` y parcial de ciclos abiertos `(organization_id, branch_id, expected_on) WHERE closed_at IS NULL`.
-- El rol de ejecución recibe permisos sobre `medication_stock_marks`, `incidents` y `password_reset_pin` en `scripts/grant-runtime-role.ts`.
+- El rol de ejecución recibe permisos sobre `medication_stock_marks` y `password_reset_pin` en `scripts/grant-runtime-role.ts`.
 
 ## Endpoints
 
@@ -88,20 +66,6 @@ Columnas: `to_notify`, `notified`, `confirmed`, `prepared`, `closed`.
 | --- | --- | --- |
 | GET | `/api/v1/stock-marks?branch_id=&medication_id=` | Marcas visibles para el usuario. |
 | PUT | `/api/v1/branches/:branchId/stock-marks/:medicationId` | `{ level }`; fija `reviewed_at` y `reviewed_by`; escribe `audit_log`. |
-
-### Incidencias
-
-| Método | Ruta | Descripción |
-| --- | --- | --- |
-| GET | `/api/v1/incidents?branch_id=&status=&type=&assigned_to=&cursor=&limit=` | Lista paginada. |
-| GET | `/api/v1/incidents/:id` | Detalle. |
-| POST | `/api/v1/incidents` | Crea incidencia. |
-| PATCH | `/api/v1/incidents/:id` | Edita metadatos o mueve entre `new` e `in_progress`. |
-| POST | `/api/v1/incidents/:id/move` | `{ to_status, after_id?, before_id? }`; `resolved` responde `400`. |
-| POST | `/api/v1/incidents/:id/resolve` | `{ resolution }` obligatoria. |
-| GET | `/api/v1/patients/:id/incidents` | Incidencias del paciente para su ficha. |
-
-Cada cambio de incidencia escribe `audit_log` y, si hay paciente, una actividad de tipo `incident`.
 
 ## Ejemplo de `GET /api/v1/board`
 
@@ -233,13 +197,10 @@ Respuesta real con el seed de rendimiento (recortada a una tarjeta por columna; 
 
 | Acción | owner / admin | pharmacist | operator | read_only |
 | --- | --- | --- | --- | --- |
-| Leer tablero, tabla, existencias e incidencias | sí | sí | sí | sí |
+| Leer tablero, tabla y existencias | sí | sí | sí | sí |
 | `cycle:move` | sí | sí | sí | no |
 | `cycle:edit-date` | sí | sí | no | no |
 | `stock:mark` | sí | sí | sí | no |
-| `incident:create` | sí | sí | sí | no |
-| `incident:move` | sí | sí | sí | no |
-| `incident:resolve` | sí | sí | no | no |
 | Marcar entregado (`POST /treatments/:id/deliver`) | sí | sí | sí | no |
 
 Visibilidad: `owner` y `admin` ven todas las sucursales; el resto solo las de `branch_members`. Las acciones nuevas se exponen en `GET /api/v1/me` (`permissions`).
@@ -270,10 +231,9 @@ npx tsx scripts/bench-board.ts
 | 2 | Actividad en paciente y tratamiento, misma transacción | `tests/phase2-board.test.ts` (con trigger de fallo) |
 | 3 | Dos movimientos con el mismo `expected_version` → `409` | `tests/phase2-board.test.ts` |
 | 4 | Inserción entre tarjetas y reequilibrado conserva el orden | `tests/cycle-transitions.test.ts` + `tests/phase2-board.test.ts` |
-| 5 | `prepared` con `out_of_stock` → `422`; confirmado crea incidencia; `low` → warning | `tests/phase2-board.test.ts` |
+| 5 | `prepared` con `out_of_stock` → `422`; confirmado mueve; `low` → warning | `tests/phase2-board.test.ts` |
 | 6 | Cambiar `expected_on` no toca cobertura ni estado derivado | `tests/phase2-board.test.ts` |
-| 7 | Resolver exige `resolution`; `/move` a `resolved` → `400` | `tests/phase2-board.test.ts` |
-| 8 | Aislamiento de tablero, existencias e incidencias entre organizaciones | `tests/phase2-board.test.ts` |
-| 9 | Usuario limitado a sucursal X no ve ni mueve ciclos de Y | `tests/phase2-board.test.ts` |
-| 10 | Tablero y tabla devuelven los mismos ciclos y orden | `tests/phase2-board.test.ts` |
-| 11 | Matriz de roles y rendimiento documentado | `tests/phase2-board.test.ts`, `tests/api.test.ts` y `docs/phase2-performance.md` |
+| 7 | Aislamiento de tablero y existencias entre organizaciones | `tests/phase2-board.test.ts` |
+| 8 | Usuario limitado a sucursal X no ve ni mueve ciclos de Y | `tests/phase2-board.test.ts` |
+| 9 | Tablero y tabla devuelven los mismos ciclos y orden | `tests/phase2-board.test.ts` |
+| 10 | Matriz de roles y rendimiento documentado | `tests/phase2-board.test.ts`, `tests/api.test.ts` y `docs/phase2-performance.md` |

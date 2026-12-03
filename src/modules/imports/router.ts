@@ -471,7 +471,7 @@ const commitHandler = (entity: Entity): RequestHandler => async (req, res) => {
             phoneHasWhatsapp: p.phoneHasWhatsapp ?? false,
             email: p.email ?? null,
             addressDetails: (p.addressDetails ?? null) as Prisma.InputJsonValue | null,
-            preferredChannel: p.preferredChannel ?? 'whatsapp',
+            preferredChannel: p.preferredChannel ?? null,
             careNotes: p.careNotes ?? null,
             customValues: (p.customValues ?? {}) as Prisma.InputJsonObject,
           } as Prisma.PatientUncheckedCreateInput,

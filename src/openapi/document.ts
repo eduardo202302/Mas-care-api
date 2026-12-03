@@ -46,10 +46,6 @@ import {
   cycleListQuery, cycleMoveInput,
 } from '../schemas/board.js';
 import { stockLevels, stockMarkInput, stockMarkQuery } from '../schemas/stock.js';
-import {
-  incidentCreate, incidentListQuery, incidentMoveInput,
-  incidentPatch, incidentResolveInput, incidentStatuses, incidentTypes,
-} from '../schemas/incident.js';
 import { patientTransferListQuery, transferInput, transferListQuery } from '../schemas/transfer.js';
 import { dashboardConsolidatedQuery } from '../schemas/dashboard.js';
 import { reportBaseQuery } from '../schemas/report.js';
@@ -77,8 +73,7 @@ const CompanyContact = registry.register('CompanyContact', z.object({
 }));
 const CompanyDetail = registry.register('CompanyDetail', CompanyBase.extend({
   memberCount: z.number().int(), branchCount: z.number().int(),
-  patientCount: z.number().int(), openCycleCount: z.number().int(), openIncidentCount: z.number().int(),
-  contacts: z.array(CompanyContact),
+  patientCount: z.number().int(), openCycleCount: z.number().int(),  contacts: z.array(CompanyContact),
 }));
 const CompanyActivity = registry.register('CompanyActivity', z.object({
   id: z.string(), numericId: z.string(), type: z.enum(companyActivityTypes),
@@ -119,7 +114,7 @@ const Patient = registry.register('Patient', z.object({
   id: z.string(), numericId: z.string(), organizationId: z.string(), primaryBranchId: z.string(), fullName: z.string(),
   documentId: z.string().nullable(), birthDate: z.date().nullable(), phone: z.string().nullable(),
   phoneHasWhatsapp: z.boolean(), email: z.string().nullable(), addressDetails: z.record(z.string(), z.unknown()).nullable(),
-  preferredChannel: z.enum(['whatsapp', 'call', 'sms']), reminderConsent: z.boolean(), reminderConsentAt: z.date().nullable(),
+  preferredChannel: z.enum(['whatsapp', 'call', 'sms', 'telegram', 'email']).nullable(), reminderConsent: z.boolean(), reminderConsentAt: z.date().nullable(),
   careNotes: z.string().nullable(), responsibleUserId: z.string().nullable(), createdBy: z.string(), createdAt: z.date(), archivedAt: z.date().nullable(),
   primaryConditionName: z.string().nullable().optional(),
 }));
@@ -255,6 +250,7 @@ const BoardCard = registry.register('BoardCard', z.object({
   stock_reviewed_at: z.string().nullable(),
   board_position: z.number().nullable(),
   closed_at: z.string().nullable(),
+  last_delivery_on: z.string().nullable(),
 }));
 const BoardColumn = registry.register('BoardColumn', z.object({
   column: z.string(),
@@ -275,27 +271,10 @@ const StockMark = registry.register('StockMark', z.object({
   organizationId: z.string(), branchId: z.string(), medicationId: z.string(),
   level: z.enum(stockLevels), reviewedAt: z.date(), reviewedBy: z.string(),
 }));
-const Incident = registry.register('Incident', z.object({
-  id: z.string(), organizationId: z.string(), branchId: z.string(),
-  patientId: z.string().nullable(), treatmentId: z.string().nullable(), cycleId: z.string().nullable(),
-  type: z.enum(incidentTypes), status: z.enum(incidentStatuses), assignedTo: z.string().nullable(),
-  description: z.string(), resolution: z.string().nullable(), createdBy: z.string(),
-  resolvedAt: z.date().nullable(), boardPosition: z.number().nullable(), createdAt: z.date(), updatedAt: z.date(),
-  branch: z.object({ id: z.string(), name: z.string(), labelColor: z.string() }).optional(),
-  patient: z.object({ id: z.string(), fullName: z.string() }).nullable().optional(),
-  assignee: z.object({ id: z.string(), name: z.string() }).nullable().optional(),
-  creator: z.object({ id: z.string(), name: z.string() }).optional(),
-}));
-const IncidentCreate = registry.register('IncidentCreate', incidentCreate);
-const IncidentPatch = registry.register('IncidentPatch', incidentPatch);
-const IncidentMoveInput = registry.register('IncidentMoveInput', incidentMoveInput);
-const IncidentResolveInput = registry.register('IncidentResolveInput', incidentResolveInput);
-const IncidentListQuery = registry.register('IncidentListQuery', incidentListQuery);
 const StockMarkQuery = registry.register('StockMarkQuery', stockMarkQuery);
 const BoardQuery = registry.register('BoardQuery', boardQuery);
 const BoardColumnsQuery = registry.register('BoardColumnsQuery', boardColumnsQuery);
 const CycleListQuery = registry.register('CycleListQuery', cycleListQuery);
-const IncidentId = z.string().min(1).openapi({ param: { name: 'id', in: 'path' }, example: 'clx123incidentid' });
 
 const BranchId = z.string().min(1).openapi({ param: { name: 'id', in: 'path' }, example: 'clx123branchid' });
 const CaregiverId = z.string().min(1).openapi({ param: { name: 'caregiverId', in: 'path' } });
@@ -733,7 +712,7 @@ registry.registerPath({
     }) } } },
   },
   responses: {
-    200: { description: 'New follow-up state and history', content: { 'application/json': { schema: FollowUpPayload.extend({ warnings: z.array(z.object({ code: z.string(), message: z.string() })), incident_id: z.string().nullable() }) } } },
+    200: { description: 'New follow-up state and history', content: { 'application/json': { schema: FollowUpPayload.extend({ warnings: z.array(z.object({ code: z.string(), message: z.string() })) }) } } },
     400: { description: 'Invalid transition or missing step data', content: { 'application/json': { schema: ErrorResponse } } },
     403: { description: 'Forbidden', content: { 'application/json': { schema: ErrorResponse } } }, 404: { description: 'Cycle not found', content: { 'application/json': { schema: ErrorResponse } } },
     409: { description: 'Stale version or closed cycle', content: { 'application/json': { schema: ErrorResponse } } }, 422: { description: 'Out of stock; confirm to continue', content: { 'application/json': { schema: ErrorResponse } } },
@@ -756,17 +735,17 @@ const DashboardCountsSchema = z.object({
 });
 const DashboardConsolidatedBranchRow = registry.register('DashboardConsolidatedBranchRow', DashboardCountsSchema.extend({
   branch_id: z.string(), name: z.string(), label_color: z.string(),
-  open_incidents: z.number().int(), failed_messages: z.number().int(),
+  failed_messages: z.number().int(),
   stock_check_age_days: z.number().int().nullable(),
 }));
 const DashboardConsolidatedTotal = registry.register('DashboardConsolidatedTotal', DashboardCountsSchema.extend({
-  open_incidents: z.number().int(), failed_messages: z.number().int(),
+  failed_messages: z.number().int(),
 }));
 const DashboardConsolidatedResponse = registry.register('DashboardConsolidatedResponse', z.object({
   date: z.string(), branches: z.array(DashboardConsolidatedBranchRow), total: DashboardConsolidatedTotal,
 }));
 registry.registerPath({
-  method: 'get', path: '/api/v1/dashboard/consolidated', summary: 'Multi-branch dashboard panel: same per-branch counts as /dashboard, plus incidents/outbox/stock-check signals, one row per accessible branch and a TOTAL row', security: [{ cookieAuth: [] }],
+  method: 'get', path: '/api/v1/dashboard/consolidated', summary: 'Multi-branch dashboard panel: same per-branch counts as /dashboard, plus outbox/stock-check signals, one row per accessible branch and a TOTAL row', security: [{ cookieAuth: [] }],
   request: { query: DashboardConsolidatedQuery },
   responses: {
     200: { description: 'Per-branch consolidated counts and a TOTAL row', content: { 'application/json': { schema: DashboardConsolidatedResponse } } },
@@ -948,7 +927,6 @@ registry.registerPath({
 });
 
 const boardStatusParam = z.object({ status: z.enum(['to_notify', 'notified', 'confirmed', 'prepared', 'closed']).openapi({ param: { name: 'status', in: 'path' } }) });
-const incidentIdParams = z.object({ id: IncidentId });
 const stockParams = z.object({
   branchId: z.string().min(1).openapi({ param: { name: 'branchId', in: 'path' } }),
   medicationId: z.string().min(1).openapi({ param: { name: 'medicationId', in: 'path' } }),
@@ -974,7 +952,7 @@ registry.registerPath({
   method: 'post', path: '/api/v1/cycles/{id}/move', summary: 'Move a cycle between operational board columns', security: [{ cookieAuth: [] }],
   request: { params: cycleIdParams, body: { content: { 'application/json': { schema: CycleMoveInput } } } },
   responses: {
-    200: { description: 'Moved card with optional warnings', content: { 'application/json': { schema: z.object({ card: BoardCard, warnings: z.array(z.object({ code: z.string(), message: z.string() })), incident_id: z.string().nullable() }).passthrough() } } },
+    200: { description: 'Moved card with optional warnings', content: { 'application/json': { schema: z.object({ card: BoardCard, warnings: z.array(z.object({ code: z.string(), message: z.string() })) }).passthrough() } } },
     400: err('Invalid target status or neighbour'), 404: err('Cycle not found'),
     409: err('Stale version or closed cycle'), 422: err('Stock out of stock without confirmation'),
   },
@@ -993,41 +971,6 @@ registry.registerPath({
   method: 'put', path: '/api/v1/branches/{branchId}/stock-marks/{medicationId}', summary: 'Set the stock level of a medication in a branch', security: [{ cookieAuth: [] }],
   request: { params: stockParams, body: { content: { 'application/json': { schema: StockMarkInput } } } },
   responses: { 200: { description: 'Saved stock mark', content: { 'application/json': { schema: StockMark } } }, 400: err('Invalid request'), 403: err('stock:mark required'), 404: err('Branch or medication not found') },
-});
-registry.registerPath({
-  method: 'get', path: '/api/v1/incidents', summary: 'List incidents visible to the user', security: [{ cookieAuth: [] }],
-  request: { query: IncidentListQuery },
-  responses: { 200: { description: 'Incidents', content: { 'application/json': { schema: z.object({ data: z.array(Incident), next_cursor: z.string().nullable() }) } } }, 403: err('treatments:read required') },
-});
-registry.registerPath({
-  method: 'post', path: '/api/v1/incidents', summary: 'Create an incident', security: [{ cookieAuth: [] }],
-  request: { body: { content: { 'application/json': { schema: IncidentCreate } } } },
-  responses: { 201: { description: 'Incident created', content: { 'application/json': { schema: Incident } } }, 400: err('Invalid request'), 403: err('incident:create required'), 404: err('Branch, patient, treatment or cycle not found') },
-});
-registry.registerPath({
-  method: 'get', path: '/api/v1/incidents/{id}', summary: 'Get one incident', security: [{ cookieAuth: [] }],
-  request: { params: incidentIdParams },
-  responses: { 200: { description: 'Incident', content: { 'application/json': { schema: Incident } } }, 403: err('treatments:read required'), 404: err('Incident not found') },
-});
-registry.registerPath({
-  method: 'patch', path: '/api/v1/incidents/{id}', summary: 'Update incident metadata or move between new and in_progress', security: [{ cookieAuth: [] }],
-  request: { params: incidentIdParams, body: { content: { 'application/json': { schema: IncidentPatch } } } },
-  responses: { 200: { description: 'Updated incident', content: { 'application/json': { schema: Incident } } }, 400: err('Invalid request'), 403: err('incident:move required'), 404: err('Incident not found'), 409: err('Incident already resolved') },
-});
-registry.registerPath({
-  method: 'post', path: '/api/v1/incidents/{id}/move', summary: 'Move an incident between new and in_progress', security: [{ cookieAuth: [] }],
-  request: { params: incidentIdParams, body: { content: { 'application/json': { schema: IncidentMoveInput } } } },
-  responses: { 200: { description: 'Moved incident', content: { 'application/json': { schema: Incident } } }, 400: err('Resolved requires /resolve or invalid neighbour'), 403: err('incident:move required'), 404: err('Incident not found'), 409: err('Incident already resolved') },
-});
-registry.registerPath({
-  method: 'post', path: '/api/v1/incidents/{id}/resolve', summary: 'Resolve an incident with a mandatory resolution', security: [{ cookieAuth: [] }],
-  request: { params: incidentIdParams, body: { content: { 'application/json': { schema: IncidentResolveInput } } } },
-  responses: { 200: { description: 'Resolved incident', content: { 'application/json': { schema: Incident } } }, 400: err('Resolution is mandatory'), 403: err('incident:resolve required'), 404: err('Incident not found'), 409: err('Incident already resolved') },
-});
-registry.registerPath({
-  method: 'get', path: '/api/v1/patients/{id}/incidents', summary: 'Incidents of one patient (patient detail column)', security: [{ cookieAuth: [] }],
-  request: { params: idParams },
-  responses: { 200: { description: 'Patient incidents', content: { 'application/json': { schema: z.object({ data: z.array(Incident) }) } } }, 403: err('patients:read required'), 404: err('Patient not found') },
 });
 
 registry.registerPath({

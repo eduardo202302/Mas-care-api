@@ -20,7 +20,7 @@ export async function effectiveSettings(tx: Tx, branchId: string): Promise<Setti
   return rows.find((row) => row.branchId === branchId) ?? rows.find((row) => row.branchId === null) ?? null;
 }
 
-/** Master who authors what the engine creates (activities and incidents need a user). */
+/** Master who authors what the engine creates (activities and tasks need a user). */
 export async function systemActor(tx: Tx, organizationId: string): Promise<string | null> {
   const master = await tx.member.findFirst({ where: { organizationId, roleRef: { key: 'master' } }, orderBy: { createdAt: 'asc' }, select: { userId: true } });
   return master?.userId ?? null;

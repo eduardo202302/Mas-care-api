@@ -2,27 +2,15 @@ import { Router } from 'express';
 import type { Prisma } from '@prisma/client';
 import { withTenant } from '../../infra/prisma.js';
 import { resolveTenant } from '../../infra/tenant.js';
+import { REFILL_PIPELINE_KEY, refillStageDefaults } from './defaults.js';
 import { defaultStageOf } from './initialStage.js';
 
 export const pipelinesRouter = Router();
 pipelinesRouter.use(resolveTenant);
 
 type Tx = Prisma.TransactionClient;
-const KEY = 'refill_cycles';
-
-const defaults = [
-  // "Creado" es la columna de entrada del tablero: toda reposición nueva empieza ahí.
-  { systemStatus: 'to_notify', name: 'Pendiente', color: '#0891b2', isInitial: true },
-  { systemStatus: 'notified', name: 'Avisado', color: '#d97706' },
-  { systemStatus: 'confirmed', name: 'Confirmado', color: '#0d9488' },
-  { systemStatus: 'confirmed', name: 'Cancelado', color: '#dc2626' },
-  { systemStatus: 'prepared', name: 'Preparado', color: '#7c3aed' },
-  { systemStatus: 'prepared', name: 'Entregado a Mensajero', color: '#2563eb' },
-  { systemStatus: 'prepared', name: 'Retiro Cliente', color: '#475569' },
-  // Única etapa de cierre: una reposición solo queda cerrada aquí.
-  { systemStatus: 'closed', name: 'Entregado Cliente', color: '#16a34a' },
-  { systemStatus: 'prepared', name: 'Compra Externa', color: '#0284c7' },
-] as const;
+const KEY = REFILL_PIPELINE_KEY;
+const defaults = refillStageDefaults;
 
 /** Board column a cycle sits in; `closed` groups delivered and not-picked-up. Cancelled cycles have none. */
 export const columnOf = (status: string) => (status === 'delivered' || status === 'not_picked_up' ? 'closed' : status === 'cancelled' ? null : status);

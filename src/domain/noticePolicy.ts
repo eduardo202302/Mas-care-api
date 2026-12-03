@@ -16,14 +16,12 @@ export type NoticeActionType =
   | 'send'
   | 'wait'
   | 'create_call_task'
-  | 'create_incident'
   | 'skip';
 
 export type NoticeAction =
   | { type: 'send'; attempt: number; channel: NoticeChannel }
   | { type: 'wait'; until: Date }
   | { type: 'create_call_task'; reason: string }
-  | { type: 'create_incident' }
   | { type: 'skip'; reason: string };
 
 export type NoticeCycleSnapshot = {
@@ -44,7 +42,7 @@ export type NoticePatientSnapshot = {
   phoneHasWhatsapp: boolean;
   reminderConsent: boolean;
   /** The patient own preference, when known. Telegram is used only if the patient linked a chat. */
-  preferredChannel?: 'whatsapp' | 'call' | 'sms' | 'telegram' | 'email';
+  preferredChannel?: 'whatsapp' | 'call' | 'sms' | 'telegram' | 'email' | null;
   /** The patient opened the bot link, so the organization bot can write to that chat. */
   telegramLinked?: boolean;
 };
@@ -164,7 +162,7 @@ export function decideNextAction(
   }
 
   // Rule 6: attempts exhausted on a cycle still waiting for a response —
-  // escalate once, never leave it silent.
+  // escalate once with a call task, never leave it silent.
   // The last attempt still gets retryAfterHours to be answered before escalating.
   if (cycle.status === 'notified' && cycle.noticeAttempts >= settings.maxNoticeAttempts) {
     if (history.lastNoticeAt) {
@@ -173,7 +171,7 @@ export function decideNextAction(
         return { type: 'wait', until: new Date(history.lastNoticeAt.getTime() + settings.retryAfterHours * 3_600_000) };
       }
     }
-    return { type: 'create_incident' };
+    return { type: 'create_call_task', reason: 'no_response' };
   }
 
   const nextAttempt = cycle.noticeAttempts + 1;

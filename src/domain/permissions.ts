@@ -3,7 +3,7 @@ export const actions = [
   'medications:read', 'medications:write', 'treatments:read', 'treatments:write', 'treatments:manage',
   'dashboard:read', 'tasks:read', 'tasks:write', 'templates:read', 'templates:write', 'imports:write',
   'settings:read', 'settings:write', 'audit:read', 'users:write', 'roles:read', 'roles:write',
-  'cycle:move', 'cycle:edit-date', 'stock:mark', 'incident:create', 'incident:move', 'incident:resolve',
+  'cycle:move', 'cycle:edit-date', 'stock:mark',
   'automation:manage', 'outbox:view', 'outbox:retry', 'inbound:assign',
   'patient:transfer', 'export:csv',
   'doctors:read', 'doctors:write', 'specialties:read', 'specialties:write',

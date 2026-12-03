@@ -7,7 +7,7 @@
  * five numbers from one implementation instead of two divergent copies.
  *
  * `no_response` counts treatments whose open cycle ran out of notice attempts without an
- * answer, or that already has an open `patient_no_response` incident.
+ * answer.
  */
 import type { Prisma } from '@prisma/client';
 import { addDays } from './coverage.js';
@@ -30,15 +30,13 @@ export type DashboardCountSettings = {
   maxNoticeAttempts?: number;
 };
 
-/** Treatments with an open cycle whose notices went unanswered, or with an open no-response incident. */
+/** Treatments with an open cycle whose notices went unanswered. */
 export const noResponseWhere = (maxNoticeAttempts = 3): Prisma.TreatmentWhereInput => ({
   cycles: {
     some: {
       closedAt: null,
-      OR: [
-        { status: 'notified', noticeAttempts: { gte: maxNoticeAttempts } },
-        { incidents: { some: { type: 'patient_no_response', status: { not: 'resolved' } } } },
-      ],
+      status: 'notified',
+      noticeAttempts: { gte: maxNoticeAttempts },
     },
   },
 });

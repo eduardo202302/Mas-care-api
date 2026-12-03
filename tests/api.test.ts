@@ -63,13 +63,8 @@ describe('phase 0 API contract', () => {
     expect(document.paths['/api/v1/cycles/{id}/expected-on'].patch).toBeDefined();
     expect(document.paths['/api/v1/stock-marks'].get).toBeDefined();
     expect(document.paths['/api/v1/branches/{branchId}/stock-marks/{medicationId}'].put).toBeDefined();
-    expect(document.paths['/api/v1/incidents'].get).toBeDefined();
-    expect(document.paths['/api/v1/incidents'].post).toBeDefined();
-    expect(document.paths['/api/v1/incidents/{id}'].get).toBeDefined();
-    expect(document.paths['/api/v1/incidents/{id}'].patch).toBeDefined();
-    expect(document.paths['/api/v1/incidents/{id}/move'].post).toBeDefined();
-    expect(document.paths['/api/v1/incidents/{id}/resolve'].post).toBeDefined();
-    expect(document.paths['/api/v1/patients/{id}/incidents'].get).toBeDefined();
+    expect(document.paths['/api/v1/incidents']).toBeUndefined();
+    expect(document.paths['/api/v1/patients/{id}/incidents']).toBeUndefined();
     expect(document.components.securitySchemes.cookieAuth).toMatchObject({ type: 'apiKey', in: 'cookie' });
   });
   it('decides permissions from the permission set of a role, not from a role name', () => {

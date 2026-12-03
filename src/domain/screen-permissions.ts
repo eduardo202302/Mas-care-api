@@ -12,13 +12,12 @@ type ScreenActions = { view: readonly Action[]; write: readonly Action[] };
 
 export const screenActions: Readonly<Record<string, ScreenActions>> = {
   inicio: { view: ['dashboard:read', 'treatments:read', 'patients:read'], write: ['treatments:write', 'export:csv'] },
-  tablero: { view: ['treatments:read', 'patients:read'], write: ['treatments:write', 'cycle:move', 'cycle:edit-date', 'stock:mark', 'incident:create'] },
-  incidencias: { view: ['treatments:read'], write: ['incident:create', 'incident:move', 'incident:resolve'] },
+  tablero: { view: ['treatments:read', 'patients:read'], write: ['treatments:write', 'cycle:move', 'cycle:edit-date', 'stock:mark'] },
   avisos: { view: ['outbox:view'], write: ['outbox:retry', 'inbound:assign'] },
   tareas: { view: ['tasks:read', 'treatments:read'], write: ['tasks:write', 'treatments:write'] },
   pacientes: {
     view: ['patients:read', 'doctors:read', 'tasks:read', 'treatments:read', 'outbox:view'],
-    write: ['patients:write', 'patients:archive', 'patient:transfer', 'treatments:write', 'treatments:manage', 'incident:create', 'tasks:write', 'imports:write', 'export:csv'],
+    write: ['patients:write', 'patients:archive', 'patient:transfer', 'treatments:write', 'treatments:manage', 'tasks:write', 'imports:write', 'export:csv'],
   },
   tratamientos: {
     view: ['treatments:read', 'patients:read', 'doctors:read', 'templates:read', 'tasks:read'],

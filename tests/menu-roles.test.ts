@@ -25,8 +25,9 @@ describe('menu catalog defaults', () => {
       expect(sql).toContain(`'${menuItemId(seed.key)}','${seed.key}',`);
       expect(sql).toContain(`'${seed.label}'`);
     }
-    // +4: etapas, trabajos, existencias y propiedades los insertan migraciones pero el seed no los deja.
-    expect(sql.match(/\('menu_/g)).toHaveLength(menuSeeds.length + 4);
+    // +5: etapas, trabajos, existencias y propiedades los insertan migraciones pero el seed no los deja;
+    // incidencias lo inserta una migración antigua y la migración remove_incidents lo borra.
+    expect(sql.match(/\('menu_/g)).toHaveLength(menuSeeds.length + 5);
   });
 
   it('uses unique keys and paths and only one level of nesting', () => {
@@ -73,7 +74,7 @@ describe('resolveVisibleMenu', () => {
 
   it('requires the API permission of the item as well', () => {
     const grants = grantsFor('inicio', 'ajustes', 'umbrales', 'usuarios');
-    expect(resolveVisibleMenu(catalog, grants, new Set()).map((item) => item.key)).toEqual(['inicio', 'ajustes', 'usuarios']);
+    expect(resolveVisibleMenu(catalog, grants, new Set()).map((item) => item.key)).toEqual(['inicio', 'usuarios', 'ajustes']);
     expect(resolveVisibleMenu(catalog, grants, new Set(['settings:read'])).map((item) => item.key)).toContain('umbrales');
   });
 

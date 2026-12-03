@@ -104,24 +104,32 @@ const dateOnlyString = (value: Date | null) => (value ? value.toISOString().slic
 export async function followUpPayload(tx: Tx, cycleId: string) {
   const cycle = await tx.refillCycle.findFirstOrThrow({
     where: { id: cycleId },
-    select: { id: true, status: true, stageId: true, version: true, closedAt: true, createdAt: true, treatmentId: true, branchId: true, organizationId: true },
+    select: { id: true, status: true, stageId: true, version: true, closedAt: true, createdAt: true, createdByUserId: true, treatmentId: true, branchId: true, organizationId: true },
   });
   const currentState = await deriveFollowUpState(tx, cycle);
   const rows = await tx.cycleStatusEvent.findMany({
     where: { cycleId },
     orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
   });
-  const userIds = [...new Set(rows.map((row) => row.userId).filter((id): id is string => Boolean(id)))];
+  const userIds = [...new Set([...rows.map((row) => row.userId), cycle.createdByUserId].filter((id): id is string => Boolean(id)))];
   const users = userIds.length
     ? await tx.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true } })
     : [];
   const names = new Map(users.map((user) => [user.id, user.name]));
+  // Quién creó la reposición: la persona que la registró; si la creó el trabajo automático, «Sistema».
+  let creator: { id: string; name: string } | null = cycle.createdByUserId
+    ? { id: cycle.createdByUserId, name: names.get(cycle.createdByUserId) ?? '' }
+    : null;
+  if (!creator) {
+    const automatic = await tx.activity.findFirst({ where: { cycleId, metadata: { path: ['auto_generated'], equals: true } }, select: { id: true } });
+    if (automatic) creator = { id: 'system', name: 'Sistema' };
+  }
   const events = rows.map((row) => ({
     id: row.id,
     from_state: row.fromState,
     to_state: row.toState,
     occurred_at: row.occurredAt.toISOString(),
-    user: row.userId ? { id: row.userId, name: names.get(row.userId) ?? '' } : null,
+    user: row.userId ? { id: row.userId, name: names.get(row.userId) ?? '' } : row.toState === 'creado' ? creator : null,
     channel: row.channel,
     contact_name: row.contactName,
     note: row.note,
@@ -139,7 +147,7 @@ export async function followUpPayload(tx: Tx, cycleId: string) {
       from_state: null,
       to_state: 'creado',
       occurred_at: cycle.createdAt.toISOString(),
-      user: null,
+      user: creator,
       channel: null,
       contact_name: null,
       note: null,

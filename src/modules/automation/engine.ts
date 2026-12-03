@@ -18,7 +18,7 @@ const num = (value: unknown, fallback: number) => (typeof value === 'number' && 
 
 /**
  * Runs one rule for one subject. Nothing here contacts a patient: it only
- * creates internal tasks/incidents and writes the run into the history.
+ * creates internal tasks and writes the run into the history.
  * Outcomes other than `done` mean nothing was created.
  */
 export async function runRule(
@@ -66,25 +66,12 @@ export async function runRule(
     await createTask(followUp.type, followUp.title, addDays(new Date(), num(params.followUpDays, 7)));
     detail = { without_consent: followUp.withoutConsent };
     summary = 'Tarea de seguimiento creada';
-  } else if (key === 'cycle_due_soon') {
+  } else {
     if (!cycle) return { outcome: 'cycle_missing' };
     const reminder = reminderTaskFor(patient.reminderConsent, patient.fullName, `${medicationName} vence el ${day(cycle.expectedOn)}`);
     await createTask(reminder.type, reminder.title, cycle.expectedOn);
     detail = { without_consent: reminder.withoutConsent };
     summary = 'Recordatorio creado';
-  } else {
-    if (!cycle) return { outcome: 'cycle_missing' };
-    const existing = await tx.incident.findFirst({ where: { cycleId: cycle.id, type: 'patient_no_response', status: { not: 'resolved' } } });
-    if (existing) return { outcome: 'incident_exists' };
-    const incident = await tx.incident.create({
-      data: {
-        organizationId, branchId, patientId: patient.id, treatmentId: treatment?.id ?? null, cycleId: cycle.id,
-        type: 'patient_no_response', status: 'new', createdBy: actorId,
-        description: `Sin respuesta tras ${num(params.days, 3)} días (${medicationName})`,
-      },
-    });
-    detail = { incident_id: incident.id };
-    summary = 'Incidencia «Sin respuesta» creada';
   }
 
   await tx.automationRun.create({
@@ -114,7 +101,7 @@ export async function fireEvent(tx: Tx, organizationId: string, key: AutomationR
   }
 }
 
-/** Time-based rules (Vence pronto, Sin respuesta) for one organization. */
+/** Time-based rules (Vence pronto) for one organization. */
 export async function runScheduledForOrganization(organizationId: string) {
   const subjects = await withTenant(organizationId, async (tx) => {
     const rules = await tx.automationRule.findMany({ where: { enabled: true } });
@@ -129,16 +116,6 @@ export async function runScheduledForOrganization(organizationId: string) {
         select, take: 500,
       });
       for (const c of cycles) found.push({ key: 'cycle_due_soon', subject: { patientId: c.treatment.patientId, treatmentId: c.treatment.id, cycleId: c.id } });
-    }
-    const noResponse = rules.find((r) => r.key === 'cycle_no_response');
-    if (noResponse) {
-      const days = num((noResponse.params as Record<string, unknown>).days, 3);
-      // shortcut: cycle.updatedAt stands in for "notified at"; any later edit restarts the clock. Upgrade if it hides real no-response cases.
-      const cycles = await tx.refillCycle.findMany({
-        where: { closedAt: null, status: 'notified', updatedAt: { lte: addDays(new Date(), -days) } },
-        select, take: 500,
-      });
-      for (const c of cycles) found.push({ key: 'cycle_no_response', subject: { patientId: c.treatment.patientId, treatmentId: c.treatment.id, cycleId: c.id } });
     }
     return found;
   });

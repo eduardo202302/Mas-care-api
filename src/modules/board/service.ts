@@ -169,6 +169,7 @@ export function presentCard(
     stock_reviewed_at: stock?.reviewedAt.toISOString() ?? null,
     board_position: cycle.boardPosition,
     closed_at: cycle.closedAt?.toISOString() ?? null,
+    last_delivery_on: treatment.lastDeliveryOn ? treatment.lastDeliveryOn.toISOString().slice(0, 10) : null,
   };
 }
 
@@ -208,11 +209,6 @@ export async function branchScope(tx: Tx, tenant: Tenant): Promise<Prisma.Refill
   // Sin el permiso de ver todas las reposiciones, solo las de los tratamientos de los que es responsable.
   if (!tenant.permissions.has('cycles:view-all')) conditions.push({ treatment: { is: { responsibleUserId: tenant.userId } } });
   return conditions.length ? { AND: conditions } : {};
-}
-
-export async function incidentBranchScope(tx: Tx, tenant: Tenant): Promise<Prisma.IncidentWhereInput> {
-  const ids = await accessibleBranchIds(tx, tenant);
-  return ids === null ? {} : { branchId: { in: ids } };
 }
 
 type DerivedContext = { today: Date; dueLimit: Date; upcomingLimit: Date };
@@ -297,6 +293,7 @@ export async function baseWhere(
   if (filters.branch_id) and.push({ branchId: filters.branch_id });
   if (Object.keys(treatment).length) and.push({ treatment: { is: treatment } });
   if (Object.keys(expectedOn).length) and.push({ expectedOn });
+  if (filters.created_by_user_id) and.push({ createdByUserId: filters.created_by_user_id });
   if (filters.expected_except) and.push({ NOT: { expectedOn: dateOnly(filters.expected_except) } });
   if (filters.created_from || filters.created_to) {
     // El día se cuenta en la hora del usuario: medianoche local = medianoche UTC + desfase.
@@ -312,9 +309,14 @@ export async function baseWhere(
   return { AND: and };
 }
 
-/** Entregado/No entregado muestra solo lo cerrado hoy, salvo que se pida un rango de fechas de cierre. */
-export function closedWindow(filters: { closed_from?: string | undefined; closed_to?: string | undefined }, today: Date): Prisma.DateTimeFilter {
-  if (!filters.closed_from && !filters.closed_to) return { gte: today };
+/** Entregado/No entregado muestra solo lo cerrado hoy, salvo que se pida un rango de fechas de cierre o de venta. */
+export function closedWindow(
+  filters: { closed_from?: string | undefined; closed_to?: string | undefined; expected_from?: string | undefined; expected_to?: string | undefined },
+  today: Date,
+): Prisma.DateTimeFilter {
+  if (!filters.closed_from && !filters.closed_to) {
+    return filters.expected_from || filters.expected_to ? { gte: new Date(0) } : { gte: today };
+  }
   return {
     ...(filters.closed_from ? { gte: dateOnly(filters.closed_from) } : {}),
     ...(filters.closed_to ? { lt: addDays(dateOnly(filters.closed_to), 1) } : {}),
@@ -487,7 +489,7 @@ function tableOrder(sort?: string[]): Prisma.RefillCycleOrderByWithRelationInput
  * Cycles in one stage. A cycle is in a stage when it points at it from the stage's column, or when it is the
  * column's default stage and the cycle points at nothing (or at a stage of another column).
  */
-async function stageWhere(tx: Tx, stageId: string): Promise<Prisma.RefillCycleWhereInput> {
+export async function stageWhere(tx: Tx, stageId: string): Promise<Prisma.RefillCycleWhereInput> {
   const stage = await tx.pipelineStage.findFirst({ where: { id: stageId } });
   if (!stage) throw new ApiError(400, 'UNKNOWN_STAGE', 'Etapa desconocida');
   const siblings = await tx.pipelineStage.findMany({ where: { pipelineId: stage.pipelineId, systemStatus: stage.systemStatus }, orderBy: { position: 'asc' }, select: { id: true, isInitial: true } });
@@ -554,7 +556,67 @@ export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQ
       take: args.take,
       skip: args.skip,
     }), () => tx.refillCycle.count({ where }));
-    const data = await presentCycleCards(tx, paged.data, settings, today);
+    const cards = await presentCycleCards(tx, paged.data, settings, today);
+    const cycleIds = paged.data.map((cycle) => cycle.id);
+    const treatmentIds = [...new Set(paged.data.map((cycle) => cycle.treatmentId))];
+    const [deliveries, externals, doseTreatments, doseSchedules] = cycleIds.length
+      ? await Promise.all([
+        tx.delivery.findMany({ where: { cycleId: { in: cycleIds } }, select: { cycleId: true, notes: true, quantity: true } }),
+        tx.activity.findMany({ where: { cycleId: { in: cycleIds }, type: 'external_purchase_recorded' }, select: { cycleId: true } }),
+        tx.treatment.findMany({
+          where: { id: { in: treatmentIds } },
+          select: { id: true, doseUnit: true, dosePerIntake: true, intakesPerDay: true, coverageEndOn: true, deliveredQuantity: true, medication: { select: { doseUnit: true } } },
+        }),
+        tx.doseSchedule.findMany({
+          where: { treatmentId: { in: treatmentIds }, effectiveTo: null },
+          orderBy: { effectiveFrom: 'asc' },
+          select: { treatmentId: true, dosePerIntake: true, frequencyType: true, intervalHours: true, anchorAt: true, weekdays: true, monthdays: true, times: true },
+        }),
+      ])
+      : [[], [], [], []];
+    const treatmentDose = new Map(doseTreatments.map((row) => [row.id, row]));
+    // Orden ascendente: el último horario abierto de cada tratamiento es el vigente.
+    const activeSchedule = new Map(doseSchedules.map((row) => [row.treatmentId, row]));
+    const externalIds = new Set(externals.map((row) => row.cycleId));
+    const previousIds = new Set(
+      deliveries.filter((row) => row.notes?.startsWith('Cantidad restante')).map((row) => row.cycleId),
+    );
+    const deliveredIds = new Set(deliveries.map((row) => row.cycleId));
+    const deliveredQuantity = new Map(deliveries.map((row) => [row.cycleId, row.quantity]));
+    // El tipo de compra no se guarda aparte: se deduce de cómo se cerró la reposición.
+    const data = cards.map((card) => {
+      const treatment = treatmentDose.get(card.treatment_id);
+      const schedule = activeSchedule.get(card.treatment_id);
+      return {
+      ...card,
+      coverage_end_on: treatment?.coverageEndOn?.toISOString().slice(0, 10) ?? null,
+      purchased_quantity: (deliveredQuantity.get(card.cycle_id) ?? treatment?.deliveredQuantity)?.toString() ?? null,
+      dose: treatment
+        ? {
+          per_intake: (schedule?.dosePerIntake ?? treatment.dosePerIntake).toString(),
+          unit: treatment.doseUnit || treatment.medication.doseUnit || '',
+          intakes_per_day: treatment.intakesPerDay.toString(),
+          schedule: schedule
+            ? {
+              frequencyType: schedule.frequencyType,
+              intervalHours: schedule.intervalHours,
+              anchorAt: schedule.anchorAt?.toISOString() ?? null,
+              weekdays: schedule.weekdays,
+              monthdays: schedule.monthdays,
+              times: schedule.times,
+            }
+            : null,
+        }
+        : null,
+      purchase_type: externalIds.has(card.cycle_id)
+        ? 'external'
+        : previousIds.has(card.cycle_id)
+          ? 'previous'
+          : deliveredIds.has(card.cycle_id)
+            ? 'current'
+            : null,
+      };
+    });
     return {
       status: query.status?.join(',') ?? null,
       stage_counts: stageCounts,

@@ -92,7 +92,7 @@ describe.skipIf(!enabled)('block 3: consolidated dashboard', () => {
     expect(rowOne).toBeDefined();
     expect(rowTwo).toBeDefined();
 
-    const keys = ['today_refills', 'due_soon', 'overdue', 'pending_pickups', 'prescriptions_to_renew', 'no_response', 'open_incidents', 'failed_messages'] as const;
+    const keys = ['today_refills', 'due_soon', 'overdue', 'pending_pickups', 'prescriptions_to_renew', 'no_response', 'failed_messages'] as const;
     for (const key of keys) {
       const expectedSum = consolidated.body.branches.reduce((sum: number, b: Record<string, number>) => sum + (b[key] ?? 0), 0);
       expect(consolidated.body.total[key]).toBe(expectedSum);

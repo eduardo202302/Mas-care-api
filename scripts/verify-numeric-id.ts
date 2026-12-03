@@ -7,7 +7,7 @@ const prisma = new PrismaClient({ datasourceUrl: directUrl });
 const tables = [
   'branches', 'settings', 'audit_log', 'patients', 'patient_caregivers',
   'patient_consents', 'medications', 'treatments', 'refill_cycles', 'outbox_messages',
-  'notices', 'incidents', 'deliveries', 'patient_transfers', 'patient_transfer_treatments',
+  'notices', 'deliveries', 'patient_transfers', 'patient_transfer_treatments',
   'activities', 'saved_views', 'tasks', 'message_templates', 'import_jobs',
   '"user"', 'password_reset_pin', 'session', 'account', 'verification',
   'organization', 'member', 'invitation', 'menu_items', 'roles',

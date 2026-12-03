@@ -15,7 +15,7 @@ export type InsertionResult =
  * Resolves where a dragged card lands inside its target column.
  *
  * A column is either fully manual (every card has a position) or default
- * ordered (expected_on for cycles, created_at for incidents). Mixing both
+ * ordered (expected_on for cycles). Mixing both
  * would silently push every unpositioned card after the manual ones, so the
  * first drag into a half-positioned column rebalances that column and
  * preserves the order the user is seeing.

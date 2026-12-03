@@ -137,10 +137,10 @@ describe('decideNextAction', () => {
       .toEqual({ type: 'create_call_task', reason: 'no_whatsapp' });
   });
 
-  it('rule 6: exhausting attempts on a cycle still waiting for a response escalates to an incident', () => {
+  it('rule 6: exhausting attempts on a cycle still waiting for a response escalates to a call task', () => {
     const exhausted: NoticeCycleSnapshot = { status: 'notified', noticeAttempts: 3 };
     expect(decideNextAction(exhausted, treatment, patient, settings, history, insideWindow))
-      .toEqual({ type: 'create_incident' });
+      .toEqual({ type: 'create_call_task', reason: 'no_response' });
   });
 
   it('rule 6: the last attempt still gets retryAfterHours to be answered before escalating', () => {
@@ -149,7 +149,7 @@ describe('decideNextAction', () => {
     expect(decideNextAction(exhausted, treatment, patient, settings, recent, insideWindow))
       .toEqual({ type: 'wait', until: new Date('2026-10-28T05:00:00Z') });
     const old: NoticeHistorySnapshot = { lastNoticeAt: new Date('2026-10-25T05:00:00Z'), lastNoticeWasManual: false };
-    expect(decideNextAction(exhausted, treatment, patient, settings, old, insideWindow)).toEqual({ type: 'create_incident' });
+    expect(decideNextAction(exhausted, treatment, patient, settings, old, insideWindow)).toEqual({ type: 'create_call_task', reason: 'no_response' });
   });
 
   it('rule 7: an overdue treatment still sends immediately, not after a wait', () => {
@@ -216,7 +216,7 @@ describe('decideNextAction', () => {
   it('rule 2: attempts below the maximum keep sending reminders; at the maximum they stop sending', () => {
     const lastNotice: NoticeHistorySnapshot = { lastNoticeAt: new Date('2026-10-20T13:30:00Z'), lastNoticeWasManual: false };
     expect(decideNextAction({ status: 'notified', noticeAttempts: 2 }, treatment, patient, settings, lastNotice, insideWindow)).toEqual({ type: 'send', attempt: 3, channel: 'whatsapp' });
-    expect(decideNextAction({ status: 'notified', noticeAttempts: 3 }, treatment, patient, settings, lastNotice, insideWindow)).toEqual({ type: 'create_incident' });
+    expect(decideNextAction({ status: 'notified', noticeAttempts: 3 }, treatment, patient, settings, lastNotice, insideWindow)).toEqual({ type: 'create_call_task', reason: 'no_response' });
   });
 
   it('rule 4 comes before the WhatsApp check: no consent never sends, whatever the phone', () => {

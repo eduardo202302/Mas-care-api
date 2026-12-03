@@ -80,7 +80,7 @@ function boardCards(board: { columns: Record<string, { cards: Array<{ cycle_id: 
   return board.columns[column]!.cards;
 }
 
-describe.skipIf(!enabled)('phase 2 board, stock and incidents', () => {
+describe.skipIf(!enabled)('phase 2 board and stock', () => {
   it('moves a cycle and writes one activity visible in both patient and treatment history', async () => {
     const { agent: owner, context } = await login('owner');
     const { treatment, patientId } = await createTreatment(owner, context, crypto.randomUUID());
@@ -201,8 +201,7 @@ describe.skipIf(!enabled)('phase 2 board, stock and incidents', () => {
       .send({ to_status: 'prepared', expected_version: blockedCycle.version, confirm_out_of_stock: true })
       .expect(200);
     expect(confirmed.body).toMatchObject({ status: 'prepared' });
-    const incidents = await owner.get(`/api/v1/incidents?branch_id=${blocked.branchId}&type=out_of_stock`).expect(200);
-    expect(incidents.body.data.some((incident: { cycleId: string }) => incident.cycleId === blockedCycle.id)).toBe(true);
+    expect(confirmed.body).not.toHaveProperty('incident_id');
 
     const low = await createTreatment(owner, context, `${suffix}-low`);
     await owner.put(`/api/v1/branches/${low.branchId}/stock-marks/${low.medicationId}`)
@@ -242,26 +241,6 @@ describe.skipIf(!enabled)('phase 2 board, stock and incidents', () => {
     expect(after.body.coverageEndOn).toBe(before.body.coverageEndOn);
     expect(after.body.derived_status).toBe(before.body.derived_status);
     expect(after.body.days_remaining).toBe(before.body.days_remaining);
-  });
-
-  it('requires a resolution and only resolves through /resolve', async () => {
-    const { agent: owner, context } = await login('owner');
-    const { treatment, patientId, branchId } = await createTreatment(owner, context, crypto.randomUUID());
-    const incident = await owner.post('/api/v1/incidents').send({
-      branch_id: branchId,
-      type: 'patient_reported',
-      patient_id: patientId,
-      treatment_id: treatment.id,
-      description: 'El paciente reportó un problema',
-    }).expect(201);
-
-    await owner.post(`/api/v1/incidents/${incident.body.id}/resolve`).send({}).expect(400);
-    await owner.post(`/api/v1/incidents/${incident.body.id}/move`).send({ to_status: 'resolved' }).expect(400)
-      .expect(({ body }) => expect(body.error.code).toBe('RESOLVE_ENDPOINT_REQUIRED'));
-    const resolved = await owner.post(`/api/v1/incidents/${incident.body.id}/resolve`)
-      .send({ resolution: 'Se contactó al paciente y se resolvió' }).expect(200);
-    expect(resolved.body).toMatchObject({ status: 'resolved', resolution: 'Se contactó al paciente y se resolvió' });
-    expect(resolved.body.resolvedAt).not.toBeNull();
   });
 
   it('keeps board and table aligned for the same filters', async () => {
@@ -310,19 +289,14 @@ describe.skipIf(!enabled)('phase 2 board, stock and incidents', () => {
     expect(new Set(ids).size).toBe(3);
   });
 
-  it('keeps organizations and branches isolated for board, stock marks and incidents', async () => {
+  it('keeps organizations and branches isolated for board and stock marks', async () => {
     const { agent: ownerA, context: contextA } = await login('owner', 'a');
     const { agent: ownerB, context: contextB } = await login('owner', 'b');
     const b = await createTreatment(ownerB, contextB, crypto.randomUUID());
     const bCycle = await openCycle(contextB.organization.id, b.treatment.id);
-    const bIncident = await ownerB.post('/api/v1/incidents').send({
-      branch_id: b.branchId, type: 'patient_no_response', patient_id: b.patientId, description: 'B private incident',
-    }).expect(201);
     await ownerB.put(`/api/v1/branches/${b.branchId}/stock-marks/${b.medicationId}`)
       .send({ level: 'low' }).expect(200);
 
-    await ownerA.get(`/api/v1/incidents/${bIncident.body.id}`).expect(404);
-    await ownerA.post(`/api/v1/incidents/${bIncident.body.id}/resolve`).send({ resolution: 'x' }).expect(404);
     await ownerA.post(`/api/v1/cycles/${bCycle.id}/move`).send({ to_status: 'confirmed', expected_version: bCycle.version }).expect(404);
     const stockA = await ownerA.get(`/api/v1/stock-marks?branch_id=${b.branchId}`).expect(200);
     expect(stockA.body.data).toHaveLength(0);
@@ -344,7 +318,7 @@ describe.skipIf(!enabled)('phase 2 board, stock and incidents', () => {
       .send({ level: 'low' }).expect(404);
   }, 180_000);
 
-  it('enforces the role matrix for board, stock and incidents', async () => {
+  it('enforces the role matrix for board and stock', async () => {
     const owner = await login('owner');
     const { treatment, branchId } = await createTreatment(owner.agent, owner.context, crypto.randomUUID());
     const cycle = await openCycle(owner.context.organization.id, treatment.id);
@@ -353,7 +327,6 @@ describe.skipIf(!enabled)('phase 2 board, stock and incidents', () => {
     await readOnly.agent.get('/api/v1/board').expect(200);
     await readOnly.agent.post(`/api/v1/cycles/${cycle.id}/move`).send({ to_status: 'confirmed', expected_version: cycle.version }).expect(403);
     await readOnly.agent.put(`/api/v1/branches/${branchId}/stock-marks/${treatment.id}`).send({ level: 'low' }).expect(403);
-    await readOnly.agent.post('/api/v1/incidents').send({ branch_id: branchId, type: 'patient_reported', description: 'x' }).expect(403);
 
     const operator = await login('operator');
     const operatorBranch = operator.context.branches.find((branch) => branch.name === 'Sucursal 2')!;
@@ -361,29 +334,18 @@ describe.skipIf(!enabled)('phase 2 board, stock and incidents', () => {
     const opCycle = await openCycle(operator.context.organization.id, opTreatment.treatment.id);
     await operator.agent.post(`/api/v1/cycles/${opCycle.id}/move`).send({ to_status: 'notified', expected_version: opCycle.version }).expect(200);
     await operator.agent.put(`/api/v1/branches/${opTreatment.branchId}/stock-marks/${opTreatment.medicationId}`).send({ level: 'in_stock' }).expect(200);
-    const opIncident = await operator.agent.post('/api/v1/incidents').send({
-      branch_id: opTreatment.branchId, type: 'patient_reported', patient_id: opTreatment.patientId, description: 'Operator incident',
-    }).expect(201);
-    await operator.agent.post(`/api/v1/incidents/${opIncident.body.id}/move`).send({ to_status: 'in_progress' }).expect(200);
-    await operator.agent.post(`/api/v1/incidents/${opIncident.body.id}/move`).send({ to_status: 'new' }).expect(409)
-      .expect(({ body }) => expect(body.error.code).toBe('INCIDENT_CANNOT_REVERT_TO_NEW'));
-    await operator.agent.patch(`/api/v1/incidents/${opIncident.body.id}`).send({ status: 'new' }).expect(409);
-    await operator.agent.post(`/api/v1/incidents/${opIncident.body.id}/resolve`).send({ resolution: 'x' }).expect(403);
     await operator.agent.patch(`/api/v1/cycles/${opCycle.id}/expected-on`).send({ expected_on: iso(addDays(5)), expected_version: opCycle.version + 1 }).expect(403);
 
     const pharmacist = await login('pharmacist');
     const pharmacistBranch = pharmacist.context.branches.find((branch) => branch.name === 'Sucursal 1')!;
     const phTreatment = await createTreatment(owner.agent, owner.context, crypto.randomUUID(), { branchId: pharmacistBranch.id });
-    const phIncident = await pharmacist.agent.post('/api/v1/incidents').send({
-      branch_id: phTreatment.branchId, type: 'patient_reported', patient_id: phTreatment.patientId, description: 'Pharmacist incident',
-    }).expect(201);
-    await pharmacist.agent.post(`/api/v1/incidents/${phIncident.body.id}/resolve`).send({ resolution: 'Resuelta por farmaceutico' }).expect(200);
     const phCycle = await openCycle(pharmacist.context.organization.id, phTreatment.treatment.id);
     await pharmacist.agent.patch(`/api/v1/cycles/${phCycle.id}/expected-on`).send({ expected_on: iso(addDays(6)), expected_version: phCycle.version }).expect(200);
 
     const permissions = (await owner.agent.get('/api/v1/me').expect(200)).body.permissions as string[];
     expect(permissions).toEqual(expect.arrayContaining([
-      'cycle:move', 'cycle:edit-date', 'stock:mark', 'incident:create', 'incident:move', 'incident:resolve',
+      'cycle:move', 'cycle:edit-date', 'stock:mark',
     ]));
+    expect(permissions).not.toEqual(expect.arrayContaining(['incident:create']));
   }, 180_000);
 });

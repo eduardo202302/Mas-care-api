@@ -11,9 +11,10 @@ import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../infra/validate.js';
 import { record } from '../audit/record.js';
 import { cycleParams } from '../../schemas/delivery.js';
-import { cycleBatchInput, cycleCloseExternalInput, cycleCreateInput, cycleEditInput, cyclePendingDoseInput, cycleExpectedOnInput, cycleFollowUpInput, cycleListQuery, cycleMoveInput, eligibleTreatmentsQuery } from '../../schemas/board.js';
+import { cycleBatchInput, cycleCloseExternalInput, cycleCreateInput, cycleEditInput, cyclePendingDoseInput, cycleExpectedOnInput, cycleFollowUpInput, cycleHistoryQuery, cycleListQuery, cycleMoveInput, eligibleTreatmentsQuery } from '../../schemas/board.js';
 import { validateCycleMove } from '../../domain/cycleTransitions.js';
 import { branchScope, dateOnly, loadCycleCard, settingsFor, tableData, todayOnly } from '../board/service.js';
+import { historyData } from './history.js';
 import { resolveInsertion } from '../board/positions.js';
 import { columnOf } from '../pipelines/router.js';
 import { initialStageId } from '../pipelines/initialStage.js';
@@ -24,6 +25,7 @@ import { canFollowUp, isClosingState, missingFields, type FollowUpState } from '
 import { deriveFollowUpState, followUpPayload, loadPickupHours, recordIfChanged, recordStatusEvent } from './followUp.js';
 import { pickupProblem } from '../../domain/pickupHours.js';
 import { doseScheduleCreateInput } from '../../schemas/dose.js';
+import { settleCycleTasks } from '../tasks/cycleTasks.js';
 
 export const cyclesRouter = Router();
 cyclesRouter.use(resolveTenant);
@@ -47,6 +49,13 @@ cyclesRouter.get('/', validateQuery(cycleListQuery), async (req, res) => {
   requirePermission(tenant.permissions, 'treatments:read');
   const query = res.locals.validatedQuery as z.infer<typeof cycleListQuery>;
   res.json(await tableData(tenant, query));
+});
+
+cyclesRouter.get('/history', validateQuery(cycleHistoryQuery), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'treatments:read');
+  const query = res.locals.validatedQuery as z.infer<typeof cycleHistoryQuery>;
+  res.json(await historyData(tenant, query));
 });
 
 cyclesRouter.post('/:id/mark-prepared', validateParams(cycleParams), async (req, res) => {
@@ -180,6 +189,7 @@ async function closeExternalCore(
         version: { increment: 1 },
       },
     });
+    await settleCycleTasks(tx, tenant, cycle.id, 'delivered');
     await syncCoverageFromInventory(tx, tenant, cycle.treatmentId);
 
     await tx.activity.create({
@@ -266,7 +276,6 @@ cyclesRouter.post('/:id/follow-up', validateParams(cycleParams), validateBody(cy
     }
 
     let warnings: Array<{ code: string; message: string }> = [];
-    let incidentId: string | null = null;
     if (isClosingState(to)) {
       await assertNotCancelled(tx, cycle);
       if (to === 'entregado_cliente') {
@@ -319,7 +328,6 @@ cyclesRouter.post('/:id/follow-up', validateParams(cycleParams), validateBody(cy
           : { note: input.note ?? null },
       });
       warnings = moved.warnings;
-      incidentId = moved.incident_id;
       if (to === 'avisado' && channel) {
         await tx.refillCycle.update({
           where: { organizationId_id: { organizationId: tenant.organizationId, id } },
@@ -345,7 +353,7 @@ cyclesRouter.post('/:id/follow-up', validateParams(cycleParams), validateBody(cy
       quantity: input.quantity ?? null,
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'cycle.follow_up', subjectId: id, metadata: { from, to } });
-    return { ...await followUpPayload(tx, id), warnings, incident_id: incidentId };
+    return { ...await followUpPayload(tx, id), warnings };
   });
   res.json(result);
 });
@@ -366,7 +374,7 @@ cyclesRouter.post('/:id/move', validateParams(cycleParams), validateBody(cycleMo
   res.json(result);
 });
 
-/** Mueve la reposición a otra columna/etapa (versión, existencias, posición e incidencia incluidas). Lo usan `/move` y el seguimiento. */
+/** Mueve la reposición a otra columna/etapa (versión, existencias y posición incluidas). Lo usan `/move` y el seguimiento. */
 export async function moveCycleTx(
   tx: Prisma.TransactionClient,
   tenant: NonNullable<Express.Request['tenant']>,
@@ -454,43 +462,7 @@ export async function moveCycleTx(
       const card = await loadCycleCard(tx, tenant, id, settings, today);
       throw new ApiError(409, 'STALE_VERSION', 'The cycle was changed by someone else', undefined, { card });
     }
-
-    let incidentId: string | null = null;
-    if (validation.to === 'prepared' && mark?.level === 'out_of_stock' && input.confirm_out_of_stock) {
-      const openIncident = await tx.incident.findFirst({
-        where: { cycleId: cycle.id, type: 'out_of_stock', status: { not: 'resolved' } },
-        select: { id: true },
-      });
-      if (!openIncident) {
-        const incident = await tx.incident.create({
-          data: {
-            organizationId: tenant.organizationId,
-            branchId: cycle.branchId,
-            patientId: cycle.treatment.patientId,
-            treatmentId: cycle.treatment.id,
-            cycleId: cycle.id,
-            type: 'out_of_stock',
-            status: 'new',
-            description: 'Ciclo marcado como preparado sin existencias confirmadas',
-            createdBy: tenant.userId,
-          },
-        });
-        incidentId = incident.id;
-        await tx.activity.create({
-          data: {
-            organizationId: tenant.organizationId,
-            patientId: cycle.treatment.patientId,
-            treatmentId: cycle.treatment.id,
-            cycleId: cycle.id,
-            type: 'incident',
-            body: 'Incidencia por falta de existencias',
-            metadata: { incident_id: incident.id, incident_type: 'out_of_stock' },
-            authorId: tenant.userId,
-          },
-        });
-        await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'incident.create', subjectId: incident.id });
-      }
-    }
+    await settleCycleTasks(tx, tenant, cycle.id, validation.to);
 
     await tx.activity.create({
       data: {
@@ -513,7 +485,7 @@ export async function moveCycleTx(
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'cycle.move', subjectId: cycle.id });
     const card = await loadCycleCard(tx, tenant, id, settings, today);
     if (!card) throw new ApiError(404, 'NOT_FOUND', 'Refill cycle not found');
-    return { ...card, card, warnings, incident_id: incidentId };
+    return { ...card, card, warnings };
 }
 
 /** Puts the cycle in a stage of its current column (null = the column's first stage). Status and version do not change. */
@@ -756,8 +728,8 @@ cyclesRouter.get('/eligible-treatments', validateQuery(eligibleTreatmentsQuery),
       prescriber_name: row.prescriberName ?? null,
       branch_name: branchNames.get(row.branchId) ?? null,
       patient: { id: row.patient.id, name: row.patient.fullName },
-      medication_name: row.medication.genericName ?? row.medication.brandName ?? row.medication.presentation,
-      medication: `${row.medication.genericName ?? row.medication.brandName ?? row.medication.presentation} ${row.presentation ?? row.medication.presentation}`.trim(),
+      medication_name: row.medication.brandName || row.medication.genericName || row.medication.presentation,
+      medication: `${row.medication.brandName || row.medication.genericName || row.medication.presentation} ${row.presentation ?? row.medication.presentation}`.trim(),
       dose_unit: row.doseUnit ?? row.medication.doseUnit,
       presentation: row.presentation ?? row.medication.presentation,
       created_at: row.createdAt.toISOString(),
@@ -928,6 +900,7 @@ cyclesRouter.post('/batch', validateBody(cycleBatchInput), async (req, res) => {
           where: { organizationId_id: { organizationId: tenant.organizationId, id: cycle.id } },
           data: { status: input.to_status, boardPosition: null, version: { increment: 1 } },
         });
+        await settleCycleTasks(tx, tenant, cycle.id, input.to_status);
         await note(cycle, 'cycle_moved', '', { batch: true, from: cycle.status, to: input.to_status });
       } else if (input.action === 'create_tasks') {
         await tx.task.create({
@@ -943,6 +916,7 @@ cyclesRouter.post('/batch', validateBody(cycleBatchInput), async (req, res) => {
           where: { organizationId_id: { organizationId: tenant.organizationId, id: cycle.id } },
           data: { status: 'cancelled', closedAt: new Date(), version: { increment: 1 } },
         });
+        await settleCycleTasks(tx, tenant, cycle.id, 'cancelled');
         await note(cycle, 'treatment_updated', input.reason ?? 'Ciclo archivado por lote', { batch: true, cancelled: true });
       }
     }

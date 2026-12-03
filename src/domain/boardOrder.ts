@@ -1,8 +1,8 @@
 /**
- * Pure fractional indexing for board columns (cycles and incidents).
+ * Pure fractional indexing for board columns (cycles).
  *
  * A NULL position means "not manually ordered yet": those cards sort by their
- * natural key (expected_on for cycles, created_at for incidents). Once a card
+ * natural key (expected_on for cycles). Once a card
  * is dragged, the whole target column gets concrete positions with gaps of 1.
  */
 
