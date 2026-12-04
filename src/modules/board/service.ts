@@ -559,7 +559,7 @@ export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQ
     const cards = await presentCycleCards(tx, paged.data, settings, today);
     const cycleIds = paged.data.map((cycle) => cycle.id);
     const treatmentIds = [...new Set(paged.data.map((cycle) => cycle.treatmentId))];
-    const [deliveries, externals, doseTreatments, doseSchedules] = cycleIds.length
+    const [deliveries, externals, doseTreatments, doseSchedules, taskCounts] = cycleIds.length
       ? await Promise.all([
         tx.delivery.findMany({ where: { cycleId: { in: cycleIds } }, select: { cycleId: true, notes: true, quantity: true } }),
         tx.activity.findMany({ where: { cycleId: { in: cycleIds }, type: 'external_purchase_recorded' }, select: { cycleId: true } }),
@@ -572,8 +572,14 @@ export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQ
           orderBy: { effectiveFrom: 'asc' },
           select: { treatmentId: true, dosePerIntake: true, frequencyType: true, intervalHours: true, anchorAt: true, weekdays: true, monthdays: true, times: true },
         }),
+        tx.task.groupBy({
+          by: ['cycleId'],
+          where: { cycleId: { in: cycleIds }, status: { in: ['open', 'in_progress', 'paused'] } },
+          _count: { _all: true },
+        }),
       ])
-      : [[], [], [], []];
+      : [[], [], [], [], []];
+    const taskCountByCycle = new Map(taskCounts.map((row) => [row.cycleId, row._count._all]));
     const treatmentDose = new Map(doseTreatments.map((row) => [row.id, row]));
     // Orden ascendente: el último horario abierto de cada tratamiento es el vigente.
     const activeSchedule = new Map(doseSchedules.map((row) => [row.treatmentId, row]));
@@ -589,6 +595,7 @@ export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQ
       const schedule = activeSchedule.get(card.treatment_id);
       return {
       ...card,
+      task_count: taskCountByCycle.get(card.cycle_id) ?? 0,
       coverage_end_on: treatment?.coverageEndOn?.toISOString().slice(0, 10) ?? null,
       purchased_quantity: (deliveredQuantity.get(card.cycle_id) ?? treatment?.deliveredQuantity)?.toString() ?? null,
       dose: treatment
