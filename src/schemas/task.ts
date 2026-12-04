@@ -7,15 +7,21 @@ export const taskTypes = [
   'prepare_delivery',
   'other',
 ] as const;
-/** open = Pendiente, in_progress = En proceso, paused = En pausa, done = Completada, cancelled = Cancelada. */
+/** open = Pendiente, in_progress = En proceso, paused = En pausa, rescheduled = Reagendada, done = Completada, cancelled = Cancelada. */
 export const taskStatuses = [
   'open',
   'in_progress',
   'paused',
+  'rescheduled',
   'done',
   'cancelled',
 ] as const;
-export const activeTaskStatuses = ['open', 'in_progress', 'paused'] as const;
+export const activeTaskStatuses = [
+  'open',
+  'in_progress',
+  'paused',
+  'rescheduled',
+] as const;
 export const taskPriorities = ['low', 'medium', 'high', 'urgent'] as const;
 export const taskFilters = ['all', 'today', 'overdue', 'upcoming'] as const;
 

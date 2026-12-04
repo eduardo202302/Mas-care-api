@@ -39,7 +39,7 @@ export async function reviewPrescriptions(options: { now?: Date; organizationId?
           if (settings.automationDryRun) { out.dryRun += 1; continue; }
           if (!actorId) continue;
           const links = { patientId: treatment.patientId, treatmentId: treatment.id, cycleId: treatment.cycles[0]?.id ?? null };
-          const openTask = await tx.task.findFirst({ where: { treatmentId: treatment.id, type: 'renew_prescription', status: { in: ['open', 'in_progress', 'paused'] } }, select: { id: true } });
+          const openTask = await tx.task.findFirst({ where: { treatmentId: treatment.id, type: 'renew_prescription', status: { in: ['open', 'in_progress', 'paused', 'rescheduled'] } }, select: { id: true } });
           if (!openTask) {
             await tx.task.create({
               data: {

@@ -574,7 +574,7 @@ export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQ
         }),
         tx.task.groupBy({
           by: ['cycleId'],
-          where: { cycleId: { in: cycleIds }, status: { in: ['open', 'in_progress', 'paused'] } },
+          where: { cycleId: { in: cycleIds }, status: { in: ['open', 'in_progress', 'paused', 'rescheduled'] } },
           _count: { _all: true },
         }),
       ])
