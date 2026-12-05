@@ -78,7 +78,7 @@ meRouter.get('/', resolveTenant, async (req, res, next) => {
     const catalog = await loadCatalog();
     // Branches and role share one transaction: each extra one costs several round trips.
     const [organization, { branches, roleInfo }] = await Promise.all([
-      prisma.organization.findUniqueOrThrow({ where: { id: tenant.organizationId }, select: { id: true, name: true, googleMapsApiKey: true } }),
+      prisma.organization.findUniqueOrThrow({ where: { id: tenant.organizationId }, select: { id: true, name: true, googleMapsApiKey: true, appliesCedula: true } }),
       withTenant(tenant.organizationId, async (tx) => {
         const branchIds = await accessibleBranchIds(tx, tenant);
         const branches = await tx.branch.findMany({

@@ -11,7 +11,7 @@ const DAY_MS = 86_400_000;
 
 /**
  * Crea en "Creado" la reposición de cada tratamiento cuando llega su fecha de
- * aviso: fin de cobertura menos los «Días de Aviso de Reposición» del propio
+ * aviso: última dosis menos los «Días de Aviso de Reposición» del propio
  * tratamiento (o los de Parámetros de Tiempo si no tiene). La fecha de venta de
  * la reposición es el día en que se crea. Una reposición ya creada para esa fecha
  * de aviso (abierta, no entregada o cancelada) no se vuelve a crear, así que cancelarla no

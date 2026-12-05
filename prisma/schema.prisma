@@ -106,6 +106,7 @@ model Patient {
   phoneHasWhatsapp       Boolean             @default(false) @map("phone_has_whatsapp")
   email                  String?
   addressDetails         Json?               @map("address_details")
+  additionalAddresses    Json                @default("[]") @map("additional_addresses")
   preferredChannel       ContactChannel?     @map("preferred_channel")
   reminderConsent        Boolean             @default(false) @map("reminder_consent")
   reminderConsentAt      DateTime?           @map("reminder_consent_at")
@@ -215,6 +216,16 @@ model PatientConsent {
   granted        Boolean
   channel        ContactChannel
   evidence       String?        @db.Text
+  /// Tratamiento (activo) al que aplica el consentimiento; sin él aplica al paciente en general.
+  treatmentId    String?        @map("treatment_id")
+  /// Último día en que el consentimiento está vigente.
+  validUntil     DateTime?      @map("valid_until") @db.Date
+  /// cash | card | transfer
+  paymentMethod  String?        @map("payment_method")
+  evidenceFileName String?      @map("evidence_file_name")
+  evidenceFileType String?      @map("evidence_file_type")
+  evidenceFileSize Int?         @map("evidence_file_size")
+  evidenceFilePath String?      @map("evidence_file_path")
   recordedBy     String         @map("recorded_by")
   recordedAt     DateTime       @default(now()) @map("recorded_at")
   patient        Patient        @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Cascade)
@@ -1551,6 +1562,7 @@ model Organization {
   description        String?
   linkedinUrl        String?             @map("linkedin_url")
   googleMapsApiKey   String?             @map("google_maps_api_key")
+  appliesCedula      Boolean             @default(true) @map("applies_cedula")
   businessHours      Json?               @map("business_hours")
   updatedAt          DateTime            @default(now()) @updatedAt @map("updated_at")
   members            Member[]

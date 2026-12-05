@@ -191,6 +191,7 @@ const CompanyBase = z.object({
   description: z.string().nullable(),
   linkedinUrl: z.string().nullable(),
   googleMapsApiKey: z.string().nullable(),
+  appliesCedula: z.boolean(),
   createdAt: z.date(),
   updatedAt: z.date(),
 });
@@ -316,6 +317,7 @@ const Patient = registry.register(
     phoneHasWhatsapp: z.boolean(),
     email: z.string().nullable(),
     addressDetails: z.record(z.string(), z.unknown()).nullable(),
+    additionalAddresses: z.array(z.record(z.string(), z.unknown())),
     preferredChannel: z
       .enum(['whatsapp', 'call', 'sms', 'telegram', 'email'])
       .nullable(),
@@ -362,10 +364,24 @@ const Consent = registry.register(
     organizationId: z.string(),
     patientId: z.string(),
     granted: z.boolean(),
-    channel: z.enum(['whatsapp', 'call', 'sms']),
+    channel: z.enum(['whatsapp', 'call', 'sms', 'telegram', 'email']),
     evidence: z.string().nullable(),
+    treatmentId: z.string().nullable(),
+    validUntil: z.date().nullable(),
+    paymentMethod: z.enum(['cash', 'card', 'transfer']).nullable(),
+    evidenceFileName: z.string().nullable(),
+    evidenceFileType: z.string().nullable(),
+    evidenceFileSize: z.number().int().nullable(),
+    hasEvidenceFile: z.boolean(),
     recordedBy: z.string(),
     recordedAt: z.date(),
+  }),
+);
+const ConsentListItem = registry.register(
+  'PatientConsentListItem',
+  Consent.extend({
+    recordedByName: z.string(),
+    treatmentName: z.string().nullable(),
   }),
 );
 const Activity = registry.register(
@@ -1637,12 +1653,38 @@ registry.registerPath({
   security: [{ cookieAuth: [] }],
   request: {
     params: z.object({ id: BranchId }),
-    body: { content: { 'application/json': { schema: ConsentInput } } },
+    body: {
+      content: {
+        'application/json': { schema: ConsentInput },
+        'multipart/form-data': { schema: ConsentInput },
+      },
+    },
   },
   responses: {
     201: {
       description: 'Consent recorded and patient reminder state updated',
       content: { 'application/json': { schema: Consent } },
+    },
+    404: {
+      description: 'Patient not found',
+      content: { 'application/json': { schema: ErrorResponse } },
+    },
+  },
+});
+registry.registerPath({
+  method: 'get',
+  path: '/api/v1/patients/{id}/consents',
+  summary: 'List the latest consent records of a patient',
+  security: [{ cookieAuth: [] }],
+  request: { params: z.object({ id: BranchId }) },
+  responses: {
+    200: {
+      description: 'Consent records, newest first',
+      content: {
+        'application/json': {
+          schema: z.object({ data: z.array(ConsentListItem) }),
+        },
+      },
     },
     404: {
       description: 'Patient not found',
@@ -1663,6 +1705,9 @@ registry.registerPath({
         'application/json': {
           schema: z.object({
             data: z.array(Activity),
+            total: z.number().int(),
+            page: z.number().int(),
+            rows: z.number().int(),
             nextCursor: z.string().nullable(),
           }),
         },

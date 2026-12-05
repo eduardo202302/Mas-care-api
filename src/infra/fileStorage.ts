@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import multer from 'multer';
+import { ApiError } from './errors.js';
 
 /**
  * Local disk storage for authorization documents (e.g. a prescription photo
@@ -75,6 +76,25 @@ export const medicationAttachmentUpload = multer({
 export function medicationAttachmentRelativePath(organizationId: string, filename: string): string {
   return path.join(MEDICATION_FILES_DIR, organizationId, filename);
 }
+
+const CONSENT_FILES_DIR = 'consents';
+const CONSENT_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+
+/** Evidencia de un consentimiento: una imagen (JPG, PNG, WEBP) o un PDF de hasta 10 MB. */
+export const consentEvidenceUpload = multer({
+  storage: diskStorageFor(CONSENT_FILES_DIR),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, callback) => {
+    if (CONSENT_MIME_TYPES.has(file.mimetype)) callback(null, true);
+    else callback(new ApiError(400, 'VALIDATION_ERROR', 'La evidencia debe ser una imagen (JPG, PNG, WEBP) o un PDF'));
+  },
+}).single('evidence_file');
+
+export function consentEvidenceRelativePath(organizationId: string, filename: string): string {
+  return path.join(CONSENT_FILES_DIR, organizationId, filename);
+}
+
+export const consentEvidenceAbsolutePath = (relativePath: string): string => authorizationDocumentAbsolutePath(relativePath);
 
 /** Path stored on DoseSchedule.authorizationDocumentPath: relative to UPLOADS_ROOT, tenant-prefixed. */
 export function authorizationDocumentRelativePath(organizationId: string, filename: string): string {

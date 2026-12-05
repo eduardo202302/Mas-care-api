@@ -64,6 +64,7 @@ const companySelect = {
   description: true,
   linkedinUrl: true,
   googleMapsApiKey: true,
+  appliesCedula: true,
   businessHours: true,
   createdAt: true,
   updatedAt: true,
@@ -235,6 +236,7 @@ companiesRouter.post('/', async (req, res, next) => {
           description: input.description ?? null,
           linkedinUrl: input.linkedinUrl ?? null,
           googleMapsApiKey: input.googleMapsApiKey ?? null,
+          ...(input.appliesCedula !== undefined ? { appliesCedula: input.appliesCedula } : {}),
           ...(input.businessHours ? { businessHours: input.businessHours } : {}),
         },
         select: companySelect,
@@ -289,6 +291,7 @@ companiesRouter.patch('/:id', async (req, res, next) => {
     if (input.description !== undefined) data.description = input.description ?? null;
     if (input.linkedinUrl !== undefined) data.linkedinUrl = input.linkedinUrl ?? null;
     if (input.googleMapsApiKey !== undefined) data.googleMapsApiKey = input.googleMapsApiKey ?? null;
+    if (input.appliesCedula !== undefined) data.appliesCedula = input.appliesCedula;
     if (input.businessHours !== undefined) data.businessHours = input.businessHours;
 
     let company;

@@ -180,7 +180,7 @@ export function calculateCoverageEndOn(input: {
   intakesPerDay: DecimalLike;
   lastDeliveryOn?: Date | null;
   lastDeliveryQuantity?: DecimalLike | null;
-  /** Fin de cobertura vigente antes de esta entrega: si aún no termina, lo que sobra se suma. */
+  /** Última dosis vigente antes de esta entrega: si aún no termina, lo que sobra se suma. */
   previousCoverageEndOn?: Date | null;
   coverageEndOn?: Date | null;
   coverageManuallyAdjusted?: boolean;

@@ -1,4 +1,4 @@
-import { Router, type Request } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { puede } from '../../domain/permissions.js';
@@ -16,11 +16,12 @@ import { hashLinkToken } from '../webhooks/telegram.js';
 import { customFilter, resolveCustomValues } from '../custom-properties/service.js';
 import {
   activityInput, activityListQuery, caregiverInput, caregiverParams, caregiverPatch,
-  consentInput, duplicateCheck, patientConditionInput, patientConditionParams, patientConditionPatch,
+  consentInput, consentParams, duplicateCheck, patientConditionInput, patientConditionParams, patientConditionPatch,
   patientCreate, patientDoctorInput, patientDoctorParams, patientDoctorPatch,
   patientListQuery, patientParams, patientPatch,
 } from '../../schemas/patient.js';
 import { patientTransferListQuery, transferInput } from '../../schemas/transfer.js';
+import { consentEvidenceAbsolutePath, consentEvidenceRelativePath, consentEvidenceUpload, removeStoredFile } from '../../infra/fileStorage.js';
 import { summarizeChanges } from '../treatments/router.js';
 
 export const patientsRouter = Router();
@@ -116,6 +117,9 @@ async function patientChanges(
   }
   if (JSON.stringify(before.addressDetails ?? null) !== JSON.stringify(after.addressDetails ?? null)) {
     changes.push({ field: 'address_details', label: 'Dirección', from: null, to: null });
+  }
+  if (JSON.stringify(before.additionalAddresses ?? []) !== JSON.stringify(after.additionalAddresses ?? [])) {
+    changes.push({ field: 'additional_addresses', label: 'Direcciones adicionales', from: null, to: null });
   }
   if (JSON.stringify(before.customValues) !== JSON.stringify(after.customValues)) {
     changes.push({ field: 'custom_values', label: 'Propiedades personalizadas', from: null, to: null });
@@ -434,27 +438,117 @@ patientsRouter.delete('/:id/caregivers/:caregiverId', validateParams(caregiverPa
   res.status(204).end();
 });
 
-patientsRouter.post('/:id/consent', validateParams(patientParams), validateBody(consentInput), async (req, res) => {
+/** Un consentimiento sin la ruta interna del archivo: el cliente solo sabe si hay evidencia adjunta. */
+function presentConsent<T extends { evidenceFilePath: string | null }>({ evidenceFilePath, ...rest }: T) {
+  return { ...rest, hasEvidenceFile: Boolean(evidenceFilePath) };
+}
+
+/**
+ * El consentimiento llega como JSON o como formulario multipart (con la evidencia adjunta).
+ * En el segundo caso los campos son texto: se convierten y, si no son válidos, se borra el archivo ya subido.
+ */
+function normalizeConsentBody(req: Request, _res: Response, next: NextFunction) {
+  const body = req.body as Record<string, unknown> | undefined;
+  if (body) {
+    if (typeof body.granted === 'string') body.granted = body.granted === 'true';
+    for (const key of ['evidence', 'treatmentId', 'validUntil', 'paymentMethod']) if (body[key] === '') delete body[key];
+  }
+  if (req.file && req.tenant && !consentInput.safeParse(body).success) {
+    void removeStoredFile(consentEvidenceRelativePath(req.tenant.organizationId, req.file.filename));
+  }
+  next();
+}
+
+patientsRouter.post('/:id/consent', validateParams(patientParams), consentEvidenceUpload, normalizeConsentBody, validateBody(consentInput), async (req, res) => {
   const tenant = req.tenant!;
-  requirePermission(tenant.permissions, 'patients:write');
+  const file = req.file;
+  try {
+    requirePermission(tenant.permissions, 'patients:write');
+    const { id } = res.locals.validatedParams as z.infer<typeof patientParams>;
+    const input = req.body as z.infer<typeof consentInput>;
+    const consent = await withTenant(tenant.organizationId, async (tx) => {
+      if (!await findAccessiblePatient(tx, tenant, id, { archivedAt: null })) throw new ApiError(404, 'NOT_FOUND', 'Patient not found');
+      if (input.treatmentId && !await tx.treatment.findFirst({ where: { id: input.treatmentId, patientId: id, status: 'active' }, select: { id: true } })) {
+        throw new ApiError(400, 'INVALID_TREATMENT', 'Elige un tratamiento activo del paciente');
+      }
+      const recorded = await tx.patientConsent.create({
+        data: {
+          organizationId: tenant.organizationId,
+          patientId: id,
+          granted: input.granted,
+          channel: input.channel,
+          ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+          ...(input.treatmentId ? { treatmentId: input.treatmentId } : {}),
+          ...(input.validUntil ? { validUntil: new Date(`${input.validUntil}T00:00:00.000Z`) } : {}),
+          ...(input.paymentMethod ? { paymentMethod: input.paymentMethod } : {}),
+          ...(file ? {
+            evidenceFileName: file.originalname.slice(0, 255),
+            evidenceFileType: file.mimetype,
+            evidenceFileSize: file.size,
+            evidenceFilePath: consentEvidenceRelativePath(tenant.organizationId, file.filename),
+          } : {}),
+          recordedBy: tenant.userId,
+        },
+      });
+      await tx.patient.update({
+        where: { organizationId_id: { organizationId: tenant.organizationId, id } },
+        data: { reminderConsent: input.granted, reminderConsentAt: input.granted ? recorded.recordedAt : null },
+      });
+      await tx.activity.create({
+        data: { organizationId: tenant.organizationId, patientId: id, type: 'consent_recorded', body: '', authorId: tenant.userId },
+      });
+      await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'patient.consent.record', subjectId: id });
+      return recorded;
+    });
+    res.status(201).json(presentConsent(consent));
+  } catch (error) {
+    if (file) await removeStoredFile(consentEvidenceRelativePath(tenant.organizationId, file.filename));
+    throw error;
+  }
+});
+
+patientsRouter.get('/:id/consents', validateParams(patientParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'patients:read');
   const { id } = res.locals.validatedParams as z.infer<typeof patientParams>;
-  const input = req.body as z.infer<typeof consentInput>;
-  const consent = await withTenant(tenant.organizationId, async (tx) => {
-    if (!await findAccessiblePatient(tx, tenant, id, { archivedAt: null })) throw new ApiError(404, 'NOT_FOUND', 'Patient not found');
-    const recorded = await tx.patientConsent.create({
-      data: { organizationId: tenant.organizationId, patientId: id, granted: input.granted, channel: input.channel, ...(input.evidence !== undefined ? { evidence: input.evidence } : {}), recordedBy: tenant.userId },
+  const data = await withTenant(tenant.organizationId, async (tx) => {
+    if (!await findAccessiblePatient(tx, tenant, id)) throw new ApiError(404, 'NOT_FOUND', 'Patient not found');
+    const rows = await tx.patientConsent.findMany({
+      where: { patientId: id },
+      orderBy: [{ recordedAt: 'desc' }, { id: 'desc' }],
+      take: 20,
+      include: { recorder: { select: { name: true } } },
     });
-    await tx.patient.update({
-      where: { organizationId_id: { organizationId: tenant.organizationId, id } },
-      data: { reminderConsent: input.granted, reminderConsentAt: input.granted ? recorded.recordedAt : null },
-    });
-    await tx.activity.create({
-      data: { organizationId: tenant.organizationId, patientId: id, type: 'consent_recorded', body: '', authorId: tenant.userId },
-    });
-    await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'patient.consent.record', subjectId: id });
-    return recorded;
+    const treatmentIds = [...new Set(rows.map((row) => row.treatmentId).filter((value): value is string => Boolean(value)))];
+    const treatments = treatmentIds.length
+      ? await tx.treatment.findMany({
+        where: { id: { in: treatmentIds } },
+        select: { id: true, name: true, medication: { select: { brandName: true, genericName: true, activeIngredient: true } } },
+      })
+      : [];
+    const names = new Map(treatments.map((treatment) => [treatment.id, treatment.name || treatment.medication.brandName || treatment.medication.genericName || treatment.medication.activeIngredient || null]));
+    return rows.map(({ recorder, ...row }) => ({
+      ...presentConsent(row),
+      recordedByName: recorder.name,
+      treatmentName: row.treatmentId ? (names.get(row.treatmentId) ?? null) : null,
+    }));
   });
-  res.status(201).json(consent);
+  res.json({ data });
+});
+
+patientsRouter.get('/:id/consents/:consentId/evidence', validateParams(consentParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'patients:read');
+  const { id, consentId } = res.locals.validatedParams as z.infer<typeof consentParams>;
+  const consent = await withTenant(tenant.organizationId, async (tx) => {
+    if (!await findAccessiblePatient(tx, tenant, id)) throw new ApiError(404, 'NOT_FOUND', 'Patient not found');
+    return tx.patientConsent.findFirst({ where: { id: consentId, patientId: id } });
+  });
+  if (!consent?.evidenceFilePath) throw new ApiError(404, 'NOT_FOUND', 'Evidence not found');
+  res.setHeader('Content-Type', consent.evidenceFileType ?? 'application/octet-stream');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(consent.evidenceFileName ?? 'evidencia')}`);
+  res.sendFile(consentEvidenceAbsolutePath(consent.evidenceFilePath));
 });
 
 // --- Patient doctors (many-to-many, history-preserving via isActive) -------------
@@ -660,17 +754,22 @@ patientsRouter.get('/:id/activities', validateParams(patientParams), validateQue
   const query = res.locals.validatedQuery as z.infer<typeof activityListQuery>;
   const result = await withTenant(tenant.organizationId, async (tx) => {
     if (!await findAccessiblePatient(tx, tenant, id)) throw new ApiError(404, 'NOT_FOUND', 'Patient not found');
-    const rows = await tx.activity.findMany({
-      where: { patientId: id, ...(query.treatment_id ? { treatmentId: query.treatment_id } : {}) },
-      include: { author: { select: { id: true, name: true } } },
-      orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
-      take: query.limit + 1,
-      ...(query.cursor ? { cursor: { organizationId_id: { organizationId: tenant.organizationId, id: query.cursor } }, skip: 1 } : {}),
-    });
+    const where = { patientId: id, ...(query.treatment_id ? { treatmentId: query.treatment_id } : {}), ...(query.type ? { type: query.type } : {}) };
+    // `page`/`rows` pagina por posición (con total); `cursor` mantiene el modo anterior.
+    const result = await paginate(
+      query,
+      ({ take, skip, cursor }) => tx.activity.findMany({
+        where,
+        include: { author: { select: { id: true, name: true } } },
+        orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+        take,
+        skip,
+        ...(cursor ? { cursor: { organizationId_id: { organizationId: tenant.organizationId, id: cursor } } } : {}),
+      }),
+      () => tx.activity.count({ where }),
+    );
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'patient.activities.read', subjectId: id });
-    const hasMore = rows.length > query.limit;
-    const data = hasMore ? rows.slice(0, query.limit) : rows;
-    return { data, nextCursor: hasMore ? data.at(-1)!.id : null };
+    return result;
   });
   res.json(result);
 });
@@ -968,6 +1067,7 @@ patientsRouter.post('/:id/duplicate', validateParams(patientParams), async (req,
         fullName: `${source.fullName} (copia)`.slice(0, 160),
         birthDate: source.birthDate,
         addressDetails: source.addressDetails as Prisma.InputJsonValue | undefined,
+        additionalAddresses: source.additionalAddresses as Prisma.InputJsonValue,
         preferredChannel: source.preferredChannel,
         careNotes: source.careNotes,
         responsibleUserId: source.responsibleUserId,

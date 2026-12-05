@@ -104,7 +104,7 @@ export const cycleCreateInput = z.object({
   responsible_user_id: z.string().min(1).nullable().optional(),
   quantity_per_cycle: z.coerce.number().positive().max(99999999.99).optional(),
   coverage_end_on: isoDate.optional(),
-  /** Fecha de venta: cuándo debería entregarse. Sin ella se usa el fin de cobertura del tratamiento. */
+  /** Fecha de venta: cuándo debería entregarse. Sin ella se usa la última dosis del tratamiento. */
   expected_on: isoDate.optional(),
   /** Cantidad a entregar, en unidades del medicamento. Sin ella se usa la entregada en el tratamiento. */
   expected_quantity: z.coerce.number().positive().max(99999999.99).optional(),

@@ -1214,7 +1214,7 @@ export async function settleUnloggedConsumption(
 }
 
 /**
- * La fecha de última dosis (fin de cobertura) sale de lo que el paciente tiene
+ * La fecha de última dosis sale de lo que el paciente tiene
  * disponible: se camina la programación de tomas desde hoy hasta agotar el saldo
  * real. Si el tratamiento tiene fecha de fin y sobra medicamento, la fecha es la de fin.
  * Devuelve el tratamiento actualizado, o null si no hubo nada que cambiar.
@@ -1696,7 +1696,7 @@ export async function applyDoseScheduleVersion(
       });
     }
     // El horario real manda sobre la cobertura calculada: si el ritmo de
-    // consumo cambia, el fin de cobertura (y el próximo aviso de reposición)
+    // consumo cambia, la última dosis (y el próximo aviso de reposición)
     // se recalculan de inmediato, igual que cuando llega una entrega.
     let coverageEndOn: Date | null = null;
     if (!treatment.coverageManuallyAdjusted && treatment.coverageEndOn !== null) {

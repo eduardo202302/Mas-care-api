@@ -81,6 +81,7 @@ export const companyCreate = z
       .optional()
       .or(z.literal('').transform(() => undefined)),
     googleMapsApiKey: optionalText(500),
+    appliesCedula: z.boolean().optional(),
     businessHours: weeklySchedule.refine(hasOpenDay, { message: 'Abre al menos un día.' }).optional(),
   })
   .strict();
