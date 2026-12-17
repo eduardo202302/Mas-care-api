@@ -167,7 +167,7 @@ Todo lo de esta sección filtra por organización (RLS más extensión Prisma) y
 
 ### Etapas del pipeline
 
-- `GET /api/v1/pipelines/refill-cycles` (cualquier miembro). Las etapas son fijas y vienen por defecto (Creado, Avisado, Confirmado, Cancelado, Preparado, Entregado a Mensajero, Retiro Cliente, Compra Externa); no hay endpoint ni pantalla para crearlas, editarlas, reordenarlas o borrarlas. Se crean al primer acceso de cada organización.
+- `GET /api/v1/pipelines/refill-cycles` (cualquier miembro). Las etapas son fijas y vienen por defecto (Creado, Avisado, Confirmado, Cancelado, Preparado, Entregado a Mensajero, Retiro Paciente, Entregado Paciente, Compra Externa); no hay endpoint ni pantalla para crearlas, editarlas, reordenarlas o borrarlas. Se crean al primer acceso de cada organización.
 - `PATCH /cycles/:id/stage` sigue moviendo un ciclo entre las etapas de su columna.
 
 ### Tablero y tabla

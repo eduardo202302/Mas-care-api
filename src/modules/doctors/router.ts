@@ -48,7 +48,7 @@ doctorsRouter.get('/', validateQuery(doctorListQuery), async (req, res) => {
     return Promise.all([
       tx.doctor.findMany({
         where, orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }], take: rows, skip,
-        include: { specialties: { include: { specialty: true } }, medicalCenters: { where: { isActive: true }, include: { medicalCenter: true } } },
+        include: { specialties: { include: { specialty: true } }, medicalCenters: { where: { isActive: true }, include: { medicalCenter: true }, orderBy: { isPrimary: 'desc' } } },
       }),
       tx.doctor.count({ where }),
     ]);
@@ -86,7 +86,7 @@ doctorsRouter.get('/:id', validateParams(doctorParams), async (req, res) => {
   const { id } = res.locals.validatedParams as z.infer<typeof doctorParams>;
   const doctor = await withTenant(tenant.organizationId, (tx) => tx.doctor.findUnique({
     where: { id },
-    include: { specialties: { include: { specialty: true } }, medicalCenters: { include: { medicalCenter: true }, orderBy: { isActive: 'desc' } } },
+    include: { specialties: { include: { specialty: true } }, medicalCenters: { include: { medicalCenter: true }, orderBy: [{ isActive: 'desc' }, { isPrimary: 'desc' }] } },
   }));
   if (!doctor) throw new ApiError(404, 'NOT_FOUND', 'Médico no encontrado.');
   res.json(doctor);
@@ -254,9 +254,13 @@ doctorsRouter.patch('/:id/medical-centers/:medicalCenterId', validateParams(doct
       await findDoctorOrThrow(tx, id);
       const existing = await tx.doctorMedicalCenter.findFirst({ where: { doctorId: id, medicalCenterId, isActive: true } });
       if (!existing) throw new ApiError(404, 'NOT_FOUND', 'El médico no tiene un vínculo activo con este centro médico.');
+      if (input.isPrimary) {
+        await tx.doctorMedicalCenter.updateMany({ where: { doctorId: id, isPrimary: true, NOT: { id: existing.id } }, data: { isPrimary: false } });
+      }
+      const data = input.isActive === false ? { ...input, isPrimary: false } : input;
       let updated;
       try {
-        updated = await tx.doctorMedicalCenter.update({ where: { organizationId_id: { organizationId: tenant.organizationId, id: existing.id } }, data: nonEmpty(input) as Prisma.DoctorMedicalCenterUncheckedUpdateInput });
+        updated = await tx.doctorMedicalCenter.update({ where: { organizationId_id: { organizationId: tenant.organizationId, id: existing.id } }, data: nonEmpty(data) as Prisma.DoctorMedicalCenterUncheckedUpdateInput });
       } catch (error) {
         if (isUniqueConflict(error)) {
           throw new ApiError(409, 'MEDICAL_CENTER_ALREADY_LINKED', 'El médico ya está activo en este centro médico.');

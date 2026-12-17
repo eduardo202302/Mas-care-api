@@ -2,8 +2,9 @@ import type { Prisma } from '@prisma/client';
 import { activeTaskStatuses } from '../../schemas/task.js';
 
 /**
- * Cuando una reposición se entrega sus tareas abiertas se completan, y cuando se cancela
- * se cancelan. Cualquier otro estado de la reposición no toca sus tareas.
+ * Cuando una reposición se entrega sus tareas abiertas se completan (y la alerta activa del
+ * paciente, aunque no esté ligada a esta reposición), y cuando se cancela se cancelan las de la
+ * reposición. Cualquier otro estado de la reposición no toca sus tareas.
  */
 export async function settleCycleTasks(
   tx: Prisma.TransactionClient,
@@ -13,8 +14,15 @@ export async function settleCycleTasks(
 ) {
   const outcome = cycleStatus === 'delivered' ? 'done' : cycleStatus === 'cancelled' ? 'cancelled' : null;
   if (!outcome) return;
+  const cycle = outcome === 'done'
+    ? await tx.refillCycle.findFirst({ where: { id: cycleId }, select: { treatment: { select: { patientId: true } } } })
+    : null;
+  const patientId = cycle?.treatment.patientId;
   const tasks = await tx.task.findMany({
-    where: { cycleId, status: { in: [...activeTaskStatuses] } },
+    where: {
+      status: { in: [...activeTaskStatuses] },
+      OR: [{ cycleId }, ...(patientId ? [{ patientId, isAlert: true }] : [])],
+    },
     select: { id: true, status: true, title: true, patientId: true, treatmentId: true },
   });
   for (const task of tasks) {

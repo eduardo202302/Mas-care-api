@@ -22,7 +22,7 @@ import { assertNotCancelled, isInCancelledStage, stageNameFor } from '../pipelin
 import { calculateCoverageEndOn, coverageReachesEndDate } from '../../domain/coverage.js';
 import { applyPendingDoseSchedule, assertPrescriptionValid, deliverCore, effectiveDoseRate, settleUnloggedConsumption, syncCoverageFromInventory } from '../treatments/router.js';
 import { canFollowUp, isClosingState, missingFields, type FollowUpState } from '../../domain/cycleFollowUp.js';
-import { deriveFollowUpState, followUpPayload, loadPickupHours, recordIfChanged, recordStatusEvent } from './followUp.js';
+import { nextCreatedOrder, deriveFollowUpState, followUpPayload, loadPickupHours, recordIfChanged, recordStatusEvent } from './followUp.js';
 import { pickupProblem } from '../../domain/pickupHours.js';
 import { doseScheduleCreateInput } from '../../schemas/dose.js';
 import { settleCycleTasks } from '../tasks/cycleTasks.js';
@@ -56,6 +56,102 @@ cyclesRouter.get('/history', validateQuery(cycleHistoryQuery), async (req, res) 
   requirePermission(tenant.permissions, 'treatments:read');
   const query = res.locals.validatedQuery as z.infer<typeof cycleHistoryQuery>;
   res.json(await historyData(tenant, query));
+});
+
+const courierQuery = z.object({
+  /** prepared: Preparados que van con el mensajero · dispatched: lo que el mensajero ya se llevó. */
+  mode: z.enum(['prepared', 'dispatched']),
+  branch_id: z.string().min(1).optional(),
+}).strict();
+
+/** Lista del mensajero: los Preparados en el orden del día, o lo que ya se llevó para marcarlo entregado. */
+cyclesRouter.get('/courier', validateQuery(courierQuery), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'treatments:read');
+  const query = res.locals.validatedQuery as z.infer<typeof courierQuery>;
+  const data = await withTenant(tenant.organizationId, async (tx) => {
+    const stages = await tx.pipelineStage.findMany({
+      where: { pipeline: { key: 'refill_cycles' }, systemStatus: 'prepared' },
+      select: { id: true, name: true },
+    });
+    const stageIds = (name: string) => stages.filter((stage) => stage.name.trim().toLowerCase() === name).map((stage) => stage.id);
+    const courierStageIds = stageIds('entregado a mensajero');
+    const pickupStageIds = stageIds('retiro paciente');
+    const stageWhere: Prisma.RefillCycleWhereInput = query.mode === 'dispatched'
+      ? { stageId: { in: courierStageIds } }
+      : { OR: [{ stageId: null }, { stageId: { notIn: [...courierStageIds, ...pickupStageIds] } }] };
+    const cycles = await tx.refillCycle.findMany({
+      where: {
+        AND: [
+          await branchScope(tx, tenant),
+          { status: 'prepared', closedAt: null },
+          stageWhere,
+          query.branch_id ? { branchId: query.branch_id } : {},
+        ],
+      },
+      orderBy: [
+        { createdOn: { sort: 'asc', nulls: 'last' } },
+        { createdOrder: { sort: 'asc', nulls: 'last' } },
+        { expectedOn: 'asc' },
+        { id: 'asc' },
+      ],
+      take: 200,
+      include: {
+        branch: { select: { name: true } },
+        treatment: {
+          select: {
+            name: true,
+            patient: { select: { id: true, fullName: true, phone: true, addressDetails: true, deliveryType: true, courierUser: { select: { name: true } } } },
+            medication: { select: { brandName: true, genericName: true, activeIngredient: true } },
+          },
+        },
+      },
+    });
+    const events = cycles.length
+      ? await tx.cycleStatusEvent.findMany({
+        where: { cycleId: { in: cycles.map((cycle) => cycle.id) }, deliveryType: { not: null } },
+        orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+        select: { cycleId: true, deliveryType: true },
+      })
+      : [];
+    const carried = new Map<string, string>();
+    for (const event of events) if (event.deliveryType && !carried.has(event.cycleId)) carried.set(event.cycleId, event.deliveryType);
+    const couriers = new Map<string, string>();
+    if (query.mode === 'dispatched' && cycles.length) {
+      const dispatches = await tx.cycleStatusEvent.findMany({
+        where: { cycleId: { in: cycles.map((cycle) => cycle.id) }, toState: 'entregado_mensajero', deliveredBy: { not: null } },
+        orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+        select: { cycleId: true, deliveredBy: true },
+      });
+      for (const event of dispatches) if (event.deliveredBy && !couriers.has(event.cycleId)) couriers.set(event.cycleId, event.deliveredBy);
+    }
+    const addressOf = (details: unknown) => {
+      const value = (details ?? {}) as Record<string, unknown>;
+      return ['address', 'sector', 'city'].map((key) => (typeof value[key] === 'string' ? (value[key] as string).trim() : '')).filter(Boolean).join(', ');
+    };
+    return cycles
+      .map((cycle) => {
+        const patient = cycle.treatment.patient;
+        const medication = cycle.treatment.medication;
+        return {
+          cycle_id: cycle.id,
+          numeric_id: cycle.numericId.toString(),
+          version: cycle.version,
+          created_on: cycle.createdOn ? cycle.createdOn.toISOString().slice(0, 10) : null,
+          created_order: cycle.createdOrder,
+          branch_name: cycle.branch.name,
+          patient: { id: patient.id, name: patient.fullName, phone: patient.phone, address: addressOf(patient.addressDetails) },
+          medication: cycle.treatment.name || medication.brandName || medication.genericName || medication.activeIngredient || '',
+          quantity: Number(cycle.expectedQuantity),
+          delivery_type: carried.get(cycle.id) ?? patient.deliveryType ?? null,
+          courier: couriers.get(cycle.id) ?? null,
+          assigned_courier: patient.courierUser?.name ?? null,
+        };
+      })
+      // Lo que el cliente retira no va con el mensajero.
+      .filter((row) => query.mode === 'dispatched' || row.delivery_type !== 'cliente');
+  });
+  res.json({ data });
 });
 
 cyclesRouter.post('/:id/mark-prepared', validateParams(cycleParams), async (req, res) => {
@@ -240,8 +336,9 @@ const moveTargets = {
   preparado: 'prepared',
   entregado_mensajero: 'prepared',
   entregado: 'prepared',
+  reenviar: 'prepared',
 } as const;
-const stageNameByState = { cancelado: 'Cancelado', entregado_mensajero: 'Entregado a Mensajero', entregado: 'Retiro Cliente' } as const;
+const stageNameByState = { cancelado: 'Cancelado', entregado_mensajero: 'Entregado a Mensajero', entregado: 'Retiro Paciente', reenviar: 'Preparado' } as const;
 
 /** Cambia el estado de seguimiento de una reposición, validando la transición y los datos del paso, y guarda su fecha y hora. */
 cyclesRouter.post('/:id/follow-up', validateParams(cycleParams), validateBody(cycleFollowUpInput), async (req, res) => {
@@ -275,6 +372,18 @@ cyclesRouter.post('/:id/follow-up', validateParams(cycleParams), validateBody(cy
       if (problem) throw new ApiError(400, 'VALIDATION_ERROR', problem, { pickup_at: problem });
     }
 
+    // El tipo de entrega elegido una vez viaja a los estados siguientes si no se vuelve a indicar.
+    const carriesDeliveryType = to === 'preparado' || to === 'entregado_mensajero' || to === 'entregado' || to === 'entregado_domicilio' || to === 'entregado_cliente';
+    const deliveryType = carriesDeliveryType
+      ? (input.delivery_type
+        ?? (await tx.cycleStatusEvent.findFirst({
+          where: { cycleId: id, deliveryType: { not: null } },
+          orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+          select: { deliveryType: true },
+        }))?.deliveryType
+        ?? null)
+      : null;
+
     let warnings: Array<{ code: string; message: string }> = [];
     if (isClosingState(to)) {
       await assertNotCancelled(tx, cycle);
@@ -299,7 +408,7 @@ cyclesRouter.post('/:id/follow-up', validateParams(cycleParams), validateBody(cy
       }
     } else {
       let stageId: string | undefined;
-      if (to === 'cancelado' || to === 'entregado_mensajero' || to === 'entregado') {
+      if (to === 'cancelado' || to === 'entregado_mensajero' || to === 'entregado' || to === 'reenviar') {
         const stageName = stageNameByState[to];
         const stage = await tx.pipelineStage.findFirst({
           where: { systemStatus: moveTargets[to], name: { equals: stageName, mode: 'insensitive' }, pipeline: { key: 'refill_cycles' } },
@@ -314,6 +423,9 @@ cyclesRouter.post('/:id/follow-up', validateParams(cycleParams), validateBody(cy
         : null;
       const pickupDay = input.pickup_on ?? input.pickup_at?.slice(0, 10);
       const pickup = (to === 'preparado' || to === 'entregado') && pickupDay ? `Fecha de recogida: ${pickupDay.split('-').reverse().join('/')}` : null;
+      const deliveryTypeLine = deliveryType ? `Tipo de entrega: ${deliveryType === 'cliente' ? 'Retira el cliente' : 'Mensajero'}` : null;
+      const courierDay = to === 'entregado_mensajero' ? (input.delivered_on ?? input.delivered_at?.slice(0, 10)) : undefined;
+      const courierDate = courierDay ? `Fecha de entrega: ${courierDay.split('-').reverse().join('/')}` : null;
       // Una sola entrada en el historial del paciente: el cambio de estado y el contacto.
       const moved = await moveCycleTx(tx, tenant, id, {
         to_status: moveTargets[to as keyof typeof moveTargets],
@@ -322,7 +434,7 @@ cyclesRouter.post('/:id/follow-up', validateParams(cycleParams), validateBody(cy
         ...(input.confirm_out_of_stock ? { confirm_out_of_stock: true } : {}),
       }, {
         state: to,
-        body: [headline, pickup, input.note].filter(Boolean).join('\n'),
+        body: [headline, to === 'reenviar' ? 'El mensajero no pudo entregar: vuelve a Preparado para reenviarla' : null, deliveryTypeLine, pickup, courierDate, input.note].filter(Boolean).join('\n'),
         metadata: channel
           ? { channel, logged: true, contact_name: input.contact_name ?? null, note: input.note ?? null }
           : { note: input.note ?? null },
@@ -347,10 +459,13 @@ cyclesRouter.post('/:id/follow-up', validateParams(cycleParams), validateBody(cy
       deliveredBy: input.delivered_by ?? null,
       pharmacy: input.pharmacy ?? null,
       purchasedOn: input.purchased_on ? dateOnly(input.purchased_on) : null,
-      deliveredAt: to === 'entregado_cliente' ? new Date(input.delivered_at ?? Date.now()) : null,
+      deliveredAt: to === 'entregado_cliente'
+        ? new Date(input.delivered_at ?? Date.now())
+        : (to === 'entregado_mensajero' || to === 'reenviar') && input.delivered_at ? new Date(input.delivered_at) : null,
       pickupOn: (to === 'preparado' || to === 'entregado') && (input.pickup_on ?? input.pickup_at) ? dateOnly(input.pickup_on ?? input.pickup_at!.slice(0, 10)) : null,
       pickupAt: to === 'entregado' && input.pickup_at ? new Date(input.pickup_at) : null,
       quantity: input.quantity ?? null,
+      deliveryType,
     });
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'cycle.follow_up', subjectId: id, metadata: { from, to } });
     return { ...await followUpPayload(tx, id), warnings };
@@ -820,6 +935,7 @@ cyclesRouter.post('/', validateBody(cycleCreateInput), async (req, res) => {
         status: 'to_notify',
         stageId: await initialStageId(tx),
         createdByUserId: tenant.userId,
+        ...await nextCreatedOrder(tx, tenant.organizationId, treatment.branchId),
         expectedOn,
         expectedQuantity: input.expected_quantity ?? treatment.deliveredQuantity ?? treatment.quantityPerCycle,
         suggestedNoticeOn: new Date(expectedOn.getTime() - (treatment.noticeLeadDays ?? settings.noticeLeadDays) * 86_400_000),

@@ -45,6 +45,39 @@ export const companyLogo = z
 const optionalText = (max: number) =>
   z.string().trim().max(max).optional().or(z.literal('').transform(() => undefined));
 
+const transferText = (max: number) => z.string().trim().max(max);
+export const transferAccountSchema = z
+  .object({
+    bank: transferText(120),
+    accountType: transferText(60),
+    accountNumber: transferText(60),
+    holderName: transferText(160),
+    holderId: transferText(60),
+  })
+  .strict();
+export type TransferAccount = z.infer<typeof transferAccountSchema>;
+
+const hasAccountData = (account: TransferAccount) => Object.values(account).some(Boolean);
+
+// Varias cuentas bancarias; las vacías se descartan y sin ninguna queda null.
+export const transferDetailsSchema = z
+  .array(transferAccountSchema)
+  .max(20)
+  .transform((accounts) => {
+    const filled = accounts.filter(hasAccountData);
+    return filled.length ? filled : null;
+  });
+
+/** Lee lo guardado: antes era una sola cuenta (objeto), ahora es una lista. */
+export function readTransferAccounts(value: unknown): TransferAccount[] | null {
+  const list = Array.isArray(value) ? value : value && typeof value === 'object' ? [value] : [];
+  const accounts = list
+    .map((item) => transferAccountSchema.safeParse(item))
+    .flatMap((result) => (result.success ? [result.data] : []))
+    .filter(hasAccountData);
+  return accounts.length ? accounts : null;
+}
+
 export const companyCreate = z
   .object({
     name: z.string().trim().min(2, 'Ingresa al menos 2 caracteres.').max(120),
@@ -82,6 +115,8 @@ export const companyCreate = z
       .or(z.literal('').transform(() => undefined)),
     googleMapsApiKey: optionalText(500),
     appliesCedula: z.boolean().optional(),
+    requiresCourier: z.boolean().optional(),
+    transferDetails: transferDetailsSchema.nullable().optional(),
     businessHours: weeklySchedule.refine(hasOpenDay, { message: 'Abre al menos un día.' }).optional(),
   })
   .strict();

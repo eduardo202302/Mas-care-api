@@ -73,12 +73,36 @@ export async function ensureMasterRole(tx: Prisma.TransactionClient, organizatio
   return role;
 }
 
+export const COURIER_ROLE_KEY = 'mensajero';
+
+/** Creates the «Mensajero» role (no permissions) so couriers can be assigned and listed. */
+export async function ensureCourierRole(tx: Prisma.TransactionClient, organizationId: string): Promise<void> {
+  const existing = await tx.role.findFirst({
+    where: { OR: [{ key: COURIER_ROLE_KEY }, { name: { equals: 'Mensajero', mode: 'insensitive' } }] },
+    select: { id: true },
+  });
+  if (existing) return;
+  await tx.role.create({
+    data: {
+      organizationId,
+      key: COURIER_ROLE_KEY,
+      name: 'Mensajero',
+      description: 'Recibe los pedidos preparados y los entrega a los pacientes.',
+      permissions: [],
+      allBranches: false,
+      isSystem: false,
+      isActive: true,
+    } as Prisma.RoleUncheckedCreateInput,
+  });
+}
+
 /**
  * Makes sure the organization has its Master role. When nobody holds it yet (a brand-new
  * organization), the first member without a role becomes its Master.
  */
 export async function ensureOrganizationMaster(organizationId: string): Promise<DbRole> {
   return withTenant(organizationId, async (tx) => {
+    await ensureCourierRole(tx, organizationId);
     const master = await ensureMasterRole(tx, organizationId);
     if (await tx.member.count({ where: { organizationId, roleId: master.id } }) === 0) {
       const first = await tx.member.findFirst({ where: { organizationId, roleId: null }, orderBy: { createdAt: 'asc' }, select: { id: true } });

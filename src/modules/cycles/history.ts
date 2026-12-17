@@ -11,7 +11,7 @@ import { defaultStageOf } from '../pipelines/initialStage.js';
 
 type Tenant = NonNullable<Express.Request['tenant']>;
 
-/** Reposiciones archivadas (tablas `_h`): las que estaban en Cancelado, Entregado Cliente y Compra Externa. */
+/** Reposiciones archivadas (tablas `_h`): las que estaban en Cancelado, Entregado Paciente y Compra Externa. */
 export async function historyData(tenant: Tenant, query: z.infer<typeof cycleHistoryQuery>) {
   return withTenant(tenant.organizationId, async (tx) => {
     const and: Prisma.RefillCycleHWhereInput[] = [];

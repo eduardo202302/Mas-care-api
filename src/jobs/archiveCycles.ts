@@ -8,7 +8,7 @@ type Tx = Prisma.TransactionClient;
 export type ArchiveCyclesSummary = { archived: number; organizations: number };
 
 /** Etapas del tablero cuyas reposiciones pasan al histórico (se buscan por nombre, sin distinguir mayúsculas). */
-const ARCHIVED_STAGE_NAMES = new Set(['cancelado', 'compra externa', 'entregado cliente']);
+const ARCHIVED_STAGE_NAMES = new Set(['cancelado', 'compra externa', 'entregado paciente']);
 const BATCH_SIZE = 200;
 const MAX_BATCHES_PER_ORGANIZATION = 50;
 
@@ -79,7 +79,7 @@ export async function archiveBatch(tx: Tx, limit = BATCH_SIZE): Promise<number> 
 
 /**
  * Mueve al histórico (tablas `_h`, con el mismo id y los mismos datos) las reposiciones que están en las etapas
- * «Cancelado», «Entregado Cliente» y «Compra Externa», junto con sus datos hijos, y las borra de las tablas
+ * «Cancelado», «Entregado Paciente» y «Compra Externa», junto con sus datos hijos, y las borra de las tablas
  * originales. Cada lote es una sola transacción: si algo falla no se pierde ni se duplica nada.
  *
  * Las actividades y tareas no se borran (son del historial del paciente): se copian y, al borrarse la reposición,

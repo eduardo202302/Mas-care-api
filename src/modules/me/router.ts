@@ -8,6 +8,7 @@ import { ensureMasterMembership } from '../companies/membership.js';
 import { prisma, withTenant } from '../../infra/prisma.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { isPlatformOwner } from '../../domain/platform-owner.js';
+import { readTransferAccounts } from '../../schemas/company.js';
 import { resolveVisibleMenu, withPlatformOwnerGrants } from '../../domain/menu-tree.js';
 import { findMemberRole, loadCatalog, loadGrants } from '../roles/system-roles.js';
 
@@ -78,7 +79,7 @@ meRouter.get('/', resolveTenant, async (req, res, next) => {
     const catalog = await loadCatalog();
     // Branches and role share one transaction: each extra one costs several round trips.
     const [organization, { branches, roleInfo }] = await Promise.all([
-      prisma.organization.findUniqueOrThrow({ where: { id: tenant.organizationId }, select: { id: true, name: true, googleMapsApiKey: true, appliesCedula: true } }),
+      prisma.organization.findUniqueOrThrow({ where: { id: tenant.organizationId }, select: { id: true, name: true, googleMapsApiKey: true, appliesCedula: true, requiresCourier: true, transferDetails: true } }),
       withTenant(tenant.organizationId, async (tx) => {
         const branchIds = await accessibleBranchIds(tx, tenant);
         const branches = await tx.branch.findMany({
@@ -92,7 +93,7 @@ meRouter.get('/', resolveTenant, async (req, res, next) => {
     ]);
     res.json({
       user: tenant.user,
-      organization,
+      organization: { ...organization, transferDetails: readTransferAccounts(organization.transferDetails) },
       allBranches: tenant.allBranches,
       roleId: roleInfo.role?.id ?? null,
       roleName: roleInfo.role?.name ?? null,

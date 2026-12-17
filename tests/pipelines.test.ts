@@ -20,7 +20,7 @@ describe.skipIf(!enabled)('pipeline (etapas fijas)', () => {
     const agent = await login('owner');
     const current = (await agent.get('/api/v1/pipelines/refill-cycles').expect(200)).body as Pipeline;
     expect(current.stages.map((s) => s.name)).toEqual(
-      expect.arrayContaining(['Pendiente', 'Avisado', 'Confirmado', 'Cancelado', 'Preparado', 'Entregado a Mensajero', 'Retiro Cliente', 'Compra Externa', 'Entregado Cliente']),
+      expect.arrayContaining(['Pendiente', 'Avisado', 'Confirmado', 'Cancelado', 'Preparado', 'Entregado a Mensajero', 'Retiro Paciente', 'Compra Externa', 'Entregado Paciente']),
     );
     await agent.put('/api/v1/pipelines/refill-cycles').send({ name: current.name, stages: [] }).expect(404);
   });

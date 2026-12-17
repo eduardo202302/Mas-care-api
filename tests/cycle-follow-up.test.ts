@@ -7,12 +7,13 @@ describe('cycleFollowUp transitions', () => {
     expect(allowedNext('avisado')).toEqual(['confirmado', 'cancelado', 'compra_externa']);
     expect(allowedNext('confirmado')).toEqual(['cancelado', 'preparado']);
     expect(allowedNext('preparado')).toEqual(['entregado_mensajero', 'entregado']);
-    expect(allowedNext('entregado_mensajero')).toEqual(['entregado_cliente']);
+    // El mensajero puede entregar, cancelar o devolver el pedido a Preparado si no pudo entregarlo.
+    expect(allowedNext('entregado_mensajero')).toEqual(['entregado_cliente', 'cancelado', 'reenviar']);
     expect(allowedNext('entregado')).toEqual(['entregado_cliente']);
   });
 
   it('final states have no next state', () => {
-    for (const state of ['cancelado', 'entregado_domicilio', 'entregado_cliente', 'compra_externa'] as const) expect(allowedNext(state)).toEqual([]);
+    for (const state of ['cancelado', 'entregado_domicilio', 'entregado_cliente', 'compra_externa', 'reenviar'] as const) expect(allowedNext(state)).toEqual([]);
   });
 
   it('rejects going back or skipping to a non-allowed state', () => {
@@ -40,7 +41,7 @@ describe('cycleFollowUp required fields', () => {
     expect(missingFields('compra_externa', {})).toEqual(['pharmacy', 'purchased_on', 'quantity', 'contact_name']);
   });
 
-  it('retiro cliente, preparado and mensajero require nothing; domicilio requires who delivers', () => {
+  it('retiro paciente, preparado and mensajero require nothing; domicilio requires who delivers', () => {
     expect(missingFields('entregado', {})).toEqual([]);
     expect(missingFields('entregado_cliente', {})).toEqual([]);
     expect(missingFields('preparado', {})).toEqual([]);

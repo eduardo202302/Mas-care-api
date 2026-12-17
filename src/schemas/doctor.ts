@@ -37,5 +37,6 @@ export const doctorMedicalCenterInput = z.object({
 }).strict();
 export const doctorMedicalCenterPatch = doctorMedicalCenterInput.omit({ medicalCenterId: true }).partial().extend({
   isActive: z.boolean().optional(),
+  isPrimary: z.boolean().optional(),
 }).strict().refine((value) => Object.keys(value).length > 0, 'Proporciona al menos un campo para actualizar');
 export const doctorMedicalCenterParams = doctorParams.extend({ medicalCenterId: z.string().min(1) });

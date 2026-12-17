@@ -24,8 +24,14 @@ const patientFields = {
   /** Direcciones adicionales; `addressDetails` es siempre la principal. */
   additionalAddresses: z.array(patientAddressDetails).max(10).optional(),
   preferredChannel: contactChannel.nullable().optional(),
+  /** Forma de pago habitual del paciente. */
+  paymentMethod: z.enum(['cash', 'card', 'transfer']).nullable().optional(),
+  /** Si el cliente retira o se lo lleva el mensajero. */
+  deliveryType: z.enum(['cliente', 'mensajero']).nullable().optional(),
   careNotes: z.string().trim().max(5000).nullable().optional(),
   responsibleUserId: z.string().min(1).nullable().optional(),
+  /** Mensajero asignado para las entregas del paciente. */
+  courierUserId: z.string().min(1).nullable().optional(),
   customValues: z.record(z.string(), z.unknown()).optional(),
 };
 
@@ -87,6 +93,14 @@ export const consentInput = z.object({
   /** Fin del consentimiento (último día vigente). */
   validUntil: z.string().date().nullable().optional(),
   paymentMethod: z.enum(consentPaymentMethods).nullable().optional(),
+}).strict();
+export const contactConsentInput = z.object({
+  /** Un solo canal por consentimiento. */
+  channel: contactChannel,
+  paymentMethod: z.enum(consentPaymentMethods).nullable().optional(),
+  evidence: z.string().trim().max(1000).nullable().optional(),
+  /** Quita el archivo de evidencia guardado (si se adjunta uno nuevo, lo reemplaza sin necesidad de esto). */
+  removeEvidenceFile: z.boolean().optional(),
 }).strict();
 export const consentParams = patientParams.extend({ consentId: z.string().min(1) });
 

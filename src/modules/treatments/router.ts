@@ -33,6 +33,8 @@ import { accentInsensitiveIds, numericIdMatches } from '../../lib/search.js';
 import { accessibleBranchIds } from '../../infra/branch-scope.js';
 import { findOrCreateSetting } from '../../infra/settings.js';
 import { initialStageId } from '../pipelines/initialStage.js';
+import { createDueCycles } from '../../jobs/createDueCycles.js';
+import { nextCreatedOrder } from '../cycles/followUp.js';
 import { resolveTenant } from '../../infra/tenant.js';
 import { validateBody, validateParams, validateQuery } from '../../infra/validate.js';
 import { record } from '../audit/record.js';
@@ -60,7 +62,7 @@ import {
   doseTakeInput,
 } from '../../schemas/dose.js';
 import { assertNotCancelled } from '../pipelines/cancelledStage.js';
-import { deriveFollowUpState, recordStatusEvent } from '../cycles/followUp.js';
+import { deriveFollowUpState, recordStatusEvent, treatmentStatusEvents } from '../cycles/followUp.js';
 import { settleCycleTasks } from '../tasks/cycleTasks.js';
 import { medicationOptionRows } from '../../schemas/medication.js';
 import { externalPurchaseInput } from '../../schemas/external-purchase.js';
@@ -707,6 +709,7 @@ export async function createTreatment(tx: Tx, tenant: NonNullable<Express.Reques
         status: 'to_notify',
         stageId: await initialStageId(tx),
         createdByUserId: tenant.userId,
+        ...await nextCreatedOrder(tx, tenant.organizationId, input.branch_id),
         expectedOn,
         // Cantidad que se planea entregar: vive en la reposición hasta que se entregue.
         expectedQuantity: input.delivered_quantity ?? input.quantity_per_cycle,
@@ -1046,6 +1049,8 @@ treatmentsRouter.post('/:id/adjust-coverage', validateParams(treatmentParams), v
     await record(tx, { organizationId: tenant.organizationId, actorId: tenant.userId, action: 'treatment.coverage_adjust', subjectId: id });
     return presentOne(tx, updated);
   });
+  // Con la última dosis ya vencida la reposición se crea de una vez, sin esperar al job por hora.
+  await createDueCycles({ organizationId: tenant.organizationId, treatmentId: id, overdueOnly: true });
   res.json(result);
 });
 
@@ -1377,6 +1382,7 @@ export async function deliverCore(
         status: 'to_notify',
         stageId: await initialStageId(tx),
         createdByUserId: tenant.userId,
+        ...await nextCreatedOrder(tx, tenant.organizationId, treatment.branchId),
         expectedOn: coverageEnd,
         expectedQuantity: treatment.quantityPerCycle,
         suggestedNoticeOn: subtractDays(coverageEnd, treatment.noticeLeadDays ?? settings.noticeLeadDays),
@@ -2211,7 +2217,19 @@ treatmentsRouter.get('/:id/last-purchase', validateParams(treatmentParams), asyn
   res.json(result);
 });
 
-treatmentsRouter.post('/:id/external-purchases', validateParams(treatmentParams), validateBody(externalPurchaseInput), async (req, res) => {
+treatmentsRouter.get('/:id/status-events',validateParams(treatmentParams), async (req, res) => {
+  const tenant = req.tenant!;
+  requirePermission(tenant.permissions, 'treatments:read');
+  const { id } = res.locals.validatedParams as z.infer<typeof treatmentParams>;
+  const events = await withTenant(tenant.organizationId, async (tx) => {
+    const treatment = await findTreatment(tx, tenant, id);
+    if (!treatment) throw new ApiError(404, 'NOT_FOUND', 'Treatment not found');
+    return treatmentStatusEvents(tx, id);
+  });
+  res.json({ events });
+});
+
+treatmentsRouter.post('/:id/external-purchases',validateParams(treatmentParams), validateBody(externalPurchaseInput), async (req, res) => {
   const tenant = req.tenant!;
   requirePermission(tenant.permissions, 'inventory:purchase');
   const { id } = res.locals.validatedParams as z.infer<typeof treatmentParams>;

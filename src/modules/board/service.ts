@@ -139,6 +139,7 @@ export function presentCard(
     priority: cycle.priority,
     type: cycle.type,
     created_at: cycle.createdAt.toISOString(),
+    created_order: cycle.createdOrder,
     pending_dose_schedule: (cycle.pendingDoseSchedule ?? null) as Record<string, string> | null,
     treatment_custom_values: treatment.customValues,
     treatment_status: treatment.status,
@@ -173,7 +174,33 @@ export function presentCard(
   };
 }
 
-export type PresentedCard = ReturnType<typeof presentCard>;
+/** Mensajero de una reposición: cuándo se le asignó el pedido y cuándo lo entregó al paciente. */
+export type CardCourier = { name: string; assigned_at: string; delivered_at: string | null };
+export type PresentedCard = ReturnType<typeof presentCard> & { courier?: CardCourier | null };
+
+async function loadDeliveredCouriers(tx: Tx, cycles: readonly BoardCycle[]) {
+  const cycleIds = cycles.map((cycle) => cycle.id);
+  const couriers = new Map<string, CardCourier>();
+  if (!cycleIds.length) return couriers;
+  const events = await tx.cycleStatusEvent.findMany({
+    where: { cycleId: { in: cycleIds }, toState: { in: ['entregado_mensajero', 'entregado_cliente'] } },
+    orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+    select: { cycleId: true, toState: true, deliveredBy: true, deliveredAt: true, occurredAt: true },
+  });
+  const deliveredAt = new Map<string, Date>();
+  for (const event of events) {
+    if (event.toState === 'entregado_cliente' && !deliveredAt.has(event.cycleId)) deliveredAt.set(event.cycleId, event.deliveredAt ?? event.occurredAt);
+  }
+  for (const event of events) {
+    if (event.toState !== 'entregado_mensajero' || !event.deliveredBy || couriers.has(event.cycleId)) continue;
+    couriers.set(event.cycleId, {
+      name: event.deliveredBy,
+      assigned_at: (event.deliveredAt ?? event.occurredAt).toISOString(),
+      delivered_at: deliveredAt.get(event.cycleId)?.toISOString() ?? null,
+    });
+  }
+  return couriers;
+}
 
 export async function presentCycleCards(
   tx: Tx,
@@ -182,12 +209,17 @@ export async function presentCycleCards(
   today: Date,
 ): Promise<PresentedCard[]> {
   const stock = await loadStockMarks(tx, cycles);
-  return cycles.map((cycle) => presentCard(
-    cycle,
-    settings,
-    stock.get(stockKey(cycle.branchId, cycle.treatment.medicationId)),
-    today,
-  ));
+  const couriers = await loadDeliveredCouriers(tx, cycles);
+  return cycles.map((cycle) => {
+    const card: PresentedCard = presentCard(
+      cycle,
+      settings,
+      stock.get(stockKey(cycle.branchId, cycle.treatment.medicationId)),
+      today,
+    );
+    const courier = couriers.get(cycle.id);
+    return courier ? { ...card, courier } : card;
+  });
 }
 
 export async function loadCycleCard(
@@ -574,7 +606,7 @@ export async function tableData(tenant: Tenant, query: z.infer<typeof cycleListQ
         }),
         tx.task.groupBy({
           by: ['cycleId'],
-          where: { cycleId: { in: cycleIds }, status: { in: ['open', 'in_progress', 'paused', 'rescheduled'] } },
+          where: { cycleId: { in: cycleIds }, isAlert: false, status: { in: ['open', 'in_progress', 'paused', 'rescheduled'] } },
           _count: { _all: true },
         }),
       ])

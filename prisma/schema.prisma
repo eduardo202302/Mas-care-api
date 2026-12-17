@@ -110,8 +110,14 @@ model Patient {
   preferredChannel       ContactChannel?     @map("preferred_channel")
   reminderConsent        Boolean             @default(false) @map("reminder_consent")
   reminderConsentAt      DateTime?           @map("reminder_consent_at")
+  /// cash | card | transfer
+  paymentMethod          String?             @map("payment_method")
+  /// cliente | mensajero
+  deliveryType           String?             @map("delivery_type")
   careNotes              String?             @map("care_notes") @db.Text
   responsibleUserId      String?             @map("responsible_user_id")
+  /// Mensajero asignado al paciente para sus entregas.
+  courierUserId          String?             @map("courier_user_id")
   createdBy              String              @map("created_by")
   createdAt              DateTime            @default(now()) @map("created_at")
   archivedAt             DateTime?           @map("archived_at")
@@ -120,9 +126,11 @@ model Patient {
   automationPausedReason String?             @map("automation_paused_reason")
   primaryBranch          Branch              @relation(fields: [organizationId, primaryBranchId], references: [organizationId, id])
   responsibleUser        User?               @relation("PatientResponsible", fields: [responsibleUserId], references: [id], onDelete: SetNull)
+  courierUser            User?               @relation("PatientCourier", fields: [courierUserId], references: [id], onDelete: SetNull)
   creator                User                @relation("PatientCreator", fields: [createdBy], references: [id], onDelete: Restrict)
   caregivers             PatientCaregiver[]
   consents               PatientConsent[]
+  contactConsents        PatientContactConsent[]
   activities             Activity[]
   treatments             Treatment[]
   tasks                  Task[]
@@ -142,6 +150,7 @@ model Patient {
   @@index([organizationId, phone])
   @@index([organizationId, primaryBranchId])
   @@index([organizationId, responsibleUserId])
+  @@index([organizationId, courierUserId])
   @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin, map: "patients_full_name_trgm_idx")
   @@map("patients")
 }
@@ -235,6 +244,30 @@ model PatientConsent {
   @@unique([organizationId, id])
   @@index([organizationId, patientId, recordedAt])
   @@map("patient_consents")
+}
+
+/// Consentimiento de comunicación: un registro por canal por el que el paciente aceptó ser contactado.
+model PatientContactConsent {
+  id               String         @id @default(cuid())
+  organizationId   String         @map("organization_id")
+  patientId        String         @map("patient_id")
+  channel          ContactChannel
+  /// cash | card | transfer
+  paymentMethod    String?        @map("payment_method")
+  evidence         String?        @db.Text
+  evidenceFileName String?        @map("evidence_file_name")
+  evidenceFileType String?        @map("evidence_file_type")
+  evidenceFileSize Int?           @map("evidence_file_size")
+  evidenceFilePath String?        @map("evidence_file_path")
+  recordedBy       String         @map("recorded_by")
+  recordedAt       DateTime       @default(now()) @map("recorded_at")
+  patient          Patient        @relation(fields: [organizationId, patientId], references: [organizationId, id], onDelete: Cascade)
+  recorder         User           @relation("PatientContactConsentRecorder", fields: [recordedBy], references: [id], onDelete: Restrict)
+
+  @@unique([organizationId, id])
+  @@unique([patientId, channel])
+  @@index([organizationId, patientId])
+  @@map("patient_contact_consents")
 }
 
 model Medication {
@@ -415,6 +448,7 @@ model DoctorMedicalCenter {
   position        String?
   scheduleNotes   String?       @map("schedule_notes") @db.Text
   phoneExtension  String?       @map("phone_extension")
+  isPrimary       Boolean       @default(false) @map("is_primary")
   isActive        Boolean       @default(true) @map("is_active")
   createdAt       DateTime      @default(now()) @map("created_at")
   updatedAt       DateTime      @updatedAt @map("updated_at")
@@ -684,6 +718,12 @@ model RefillCycle {
   type                CycleType?
   /// Cambio de la programación de dosis pedido en esta reposición; se aplica al tratamiento recién al marcarla entregada.
   pendingDoseSchedule Json?              @map("pending_dose_schedule")
+  /// Día (de la compañía) en que se marcó Preparado y número del pedido ese día en su sucursal; vuelve a 1 cada día.
+  preparedOn          DateTime?          @map("prepared_on") @db.Date
+  preparedOrder       Int?               @map("prepared_order")
+  /// Día (de la compañía) en que se creó la reposición y su número ese día en su sucursal; vuelve a 1 cada día.
+  createdOn           DateTime?          @map("created_on") @db.Date
+  createdOrder        Int?               @map("created_order")
   createdAt           DateTime           @default(now()) @map("created_at")
   updatedAt           DateTime           @updatedAt @map("updated_at")
   organization        Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -707,6 +747,8 @@ model RefillCycle {
   @@index([organizationId, branchId, status, closedAt])
   @@index([organizationId, branchId, status, boardPosition])
   @@index([organizationId, stageId])
+  @@index([organizationId, branchId, preparedOn, preparedOrder], map: "refill_cycles_prepared_order_idx")
+  @@index([organizationId, branchId, createdOn, createdOrder], map: "refill_cycles_created_order_idx")
   @@map("refill_cycles")
 }
 
@@ -730,6 +772,8 @@ model CycleStatusEvent {
   pickupAt       DateTime?   @map("pickup_at") @db.Timestamptz(6)
   deliveredAt    DateTime?   @map("delivered_at") @db.Timestamptz(6)
   quantity       Decimal?    @db.Decimal(10, 2)
+  /// cliente | mensajero
+  deliveryType   String?     @map("delivery_type")
   cycle          RefillCycle @relation(fields: [cycleId], references: [id], onDelete: Cascade)
 
   @@unique([organizationId, id])
@@ -1286,6 +1330,7 @@ model Task {
   treatmentId           String?      @map("treatment_id")
   cycleId               String?      @map("cycle_id")
   autoGenerated         Boolean      @default(false) @map("auto_generated")
+  isAlert               Boolean      @default(false) @map("is_alert")
   completedAt           DateTime?    @map("completed_at")
   completedBy           String?      @map("completed_by")
   customTypeId          String?      @map("custom_type_id")
@@ -1435,8 +1480,10 @@ model User {
   invitations               Invitation[]
   branchMemberships         BranchMember[]
   responsiblePatients       Patient[]             @relation("PatientResponsible")
+  courierPatients           Patient[]             @relation("PatientCourier")
   createdPatients           Patient[]             @relation("PatientCreator")
   recordedConsents          PatientConsent[]
+  recordedContactConsents   PatientContactConsent[] @relation("PatientContactConsentRecorder")
   recordedConditions        PatientCondition[]
   responsibleTreatments     Treatment[]           @relation("TreatmentResponsible")
   createdCycles             RefillCycle[]         @relation("CycleCreatedBy")
@@ -1563,6 +1610,10 @@ model Organization {
   linkedinUrl        String?             @map("linkedin_url")
   googleMapsApiKey   String?             @map("google_maps_api_key")
   appliesCedula      Boolean             @default(true) @map("applies_cedula")
+  /// Si es true, cada paciente con entrega a domicilio debe tener un mensajero asignado.
+  requiresCourier    Boolean             @default(false) @map("requires_courier")
+  /// Datos de transferencia de la compañía: { bank, accountType, accountNumber, holderName, holderId }.
+  transferDetails    Json?               @map("transfer_details")
   businessHours      Json?               @map("business_hours")
   updatedAt          DateTime            @default(now()) @updatedAt @map("updated_at")
   members            Member[]
@@ -1950,6 +2001,10 @@ model RefillCycleH {
   priority            CyclePriority?
   type                CycleType?
   pendingDoseSchedule Json?              @map("pending_dose_schedule")
+  preparedOn          DateTime?          @map("prepared_on") @db.Date
+  preparedOrder       Int?               @map("prepared_order")
+  createdOn           DateTime?          @map("created_on") @db.Date
+  createdOrder        Int?               @map("created_order")
   createdAt           DateTime           @default(now()) @map("created_at")
   updatedAt           DateTime           @map("updated_at")
   numericId           BigInt             @unique @map("numeric_id")
@@ -1978,6 +2033,7 @@ model CycleStatusEventH {
   pickupAt       DateTime?   @map("pickup_at") @db.Timestamptz(6)
   deliveredAt    DateTime?   @map("delivered_at") @db.Timestamptz(6)
   quantity       Decimal?    @db.Decimal(10, 2)
+  deliveryType   String?     @map("delivery_type")
   @@index([organizationId, cycleId])
   @@map("cycle_status_events_h")
 }
@@ -2096,6 +2152,7 @@ model TaskH {
   treatmentId           String?      @map("treatment_id")
   cycleId               String?      @map("cycle_id")
   autoGenerated         Boolean      @default(false) @map("auto_generated")
+  isAlert               Boolean      @default(false) @map("is_alert")
   completedAt           DateTime?    @map("completed_at")
   completedBy           String?      @map("completed_by")
   createdAt             DateTime     @default(now()) @map("created_at")

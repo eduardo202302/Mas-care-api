@@ -53,7 +53,13 @@ const taskFields = {
   auto_generated: z.boolean().optional(),
 };
 
-export const taskCreate = z.object(taskFields).strict();
+export const taskCreate = z
+  .object({ ...taskFields, is_alert: z.boolean().optional() })
+  .strict()
+  .refine(
+    (value) => !value.is_alert || Boolean(value.cycle_id),
+    'Una alerta de seguimiento debe estar ligada a una reposición',
+  );
 export const taskPatch = z
   .object({
     ...taskFields,
@@ -106,6 +112,9 @@ export const taskListQuery = z.object({
   treatment_id: z.string().optional(),
   cycle_id: z.string().optional(),
   assigned_to: z.string().optional(),
+  is_alert: z.enum(['true', 'false']).optional(),
+  /** `true`: solo con fecha ya pasada; `false`: sin fecha o con fecha por llegar. */
+  overdue: z.enum(['true', 'false']).optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
   cursor: z.string().optional(),
   ...pagingFields,

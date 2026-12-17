@@ -12,8 +12,8 @@ export const refillStageDefaults = [
   { systemStatus: 'confirmed', name: 'Cancelado', color: '#dc2626' },
   { systemStatus: 'prepared', name: 'Preparado', color: '#7c3aed' },
   { systemStatus: 'prepared', name: 'Entregado a Mensajero', color: '#2563eb' },
-  { systemStatus: 'prepared', name: 'Retiro Cliente', color: '#475569' },
+  { systemStatus: 'prepared', name: 'Retiro Paciente', color: '#475569' },
   // Única etapa de cierre: una reposición solo queda cerrada aquí.
-  { systemStatus: 'closed', name: 'Entregado Cliente', color: '#16a34a' },
+  { systemStatus: 'closed', name: 'Entregado Paciente', color: '#16a34a' },
   { systemStatus: 'prepared', name: 'Compra Externa', color: '#0284c7' },
 ] as const;

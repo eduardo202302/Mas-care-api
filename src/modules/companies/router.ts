@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Router, type Request } from 'express';
 import { fromNodeHeaders } from 'better-auth/node';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { auth } from '../../infra/auth.js';
 import { prisma, withTenant } from '../../infra/prisma.js';
 import { accentInsensitiveIds, numericIdMatches } from '../../lib/search.js';
@@ -18,6 +18,7 @@ import {
   companyListQuery,
   companyParams,
   companyPatch,
+  readTransferAccounts,
 } from '../../schemas/company.js';
 import {
   companyActivityCreate,
@@ -65,6 +66,8 @@ const companySelect = {
   linkedinUrl: true,
   googleMapsApiKey: true,
   appliesCedula: true,
+  requiresCourier: true,
+  transferDetails: true,
   businessHours: true,
   createdAt: true,
   updatedAt: true,
@@ -95,6 +98,7 @@ function present(
     pin: company.pin ?? '',
     domain,
     annualRevenue: company.annualRevenue === null ? null : Number(company.annualRevenue),
+    transferDetails: readTransferAccounts(company.transferDetails),
     linkToken,
     ...(domain ? companyLinks(domain, linkToken) : { registrationLink: '', loginLink: '' }),
     ...(detail ? { memberCount: _count.members, branchCount: _count.branches, ...extra } : {}),
@@ -237,6 +241,8 @@ companiesRouter.post('/', async (req, res, next) => {
           linkedinUrl: input.linkedinUrl ?? null,
           googleMapsApiKey: input.googleMapsApiKey ?? null,
           ...(input.appliesCedula !== undefined ? { appliesCedula: input.appliesCedula } : {}),
+          ...(input.requiresCourier !== undefined ? { requiresCourier: input.requiresCourier } : {}),
+          ...(input.transferDetails ? { transferDetails: input.transferDetails } : {}),
           ...(input.businessHours ? { businessHours: input.businessHours } : {}),
         },
         select: companySelect,
@@ -292,6 +298,8 @@ companiesRouter.patch('/:id', async (req, res, next) => {
     if (input.linkedinUrl !== undefined) data.linkedinUrl = input.linkedinUrl ?? null;
     if (input.googleMapsApiKey !== undefined) data.googleMapsApiKey = input.googleMapsApiKey ?? null;
     if (input.appliesCedula !== undefined) data.appliesCedula = input.appliesCedula;
+    if (input.requiresCourier !== undefined) data.requiresCourier = input.requiresCourier;
+    if (input.transferDetails !== undefined) data.transferDetails = input.transferDetails ?? Prisma.DbNull;
     if (input.businessHours !== undefined) data.businessHours = input.businessHours;
 
     let company;

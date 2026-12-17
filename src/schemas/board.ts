@@ -62,6 +62,8 @@ export const cycleFollowUpInput = z.object({
   pickup_on: isoDate.nullable().optional(),
   pickup_at: z.string().datetime().nullable().optional(),
   picked_up_by: z.enum(['patient', 'caregiver', 'home_delivery', 'other']).nullable().optional(),
+  /** Si el cliente retira o lo lleva el mensajero; viaja a los estados siguientes si ya está lleno. */
+  delivery_type: z.enum(['cliente', 'mensajero']).nullable().optional(),
   pharmacy: z.string().trim().max(160).nullable().optional(),
   purchased_on: isoDate.nullable().optional(),
   quantity: z.number().positive().max(99999999.99).nullable().optional(),

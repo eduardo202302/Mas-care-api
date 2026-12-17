@@ -17,6 +17,7 @@ import {
   caregiverParams,
   caregiverPatch,
   consentInput,
+  contactConsentInput,
   duplicateCheck,
   patientConditionInput,
   patientConditionPatch,
@@ -192,6 +193,8 @@ const CompanyBase = z.object({
   linkedinUrl: z.string().nullable(),
   googleMapsApiKey: z.string().nullable(),
   appliesCedula: z.boolean(),
+  requiresCourier: z.boolean(),
+  transferDetails: z.array(z.object({ bank: z.string(), accountType: z.string(), accountNumber: z.string(), holderName: z.string(), holderId: z.string() })).nullable(),
   createdAt: z.date(),
   updatedAt: z.date(),
 });
@@ -1692,6 +1695,80 @@ registry.registerPath({
     },
   },
 });
+const ContactConsentInput = registry.register('ContactConsentInput', contactConsentInput);
+const ContactConsent = registry.register(
+  'PatientContactConsent',
+  z.object({
+    id: z.string(),
+    channel: z.enum(['whatsapp', 'call', 'sms', 'telegram', 'email']),
+    recordedAt: z.date(),
+    recordedByName: z.string(),
+    paymentMethod: z.enum(['cash', 'card', 'transfer']).nullable(),
+    evidence: z.string().nullable(),
+    evidenceFileName: z.string().nullable(),
+    hasEvidenceFile: z.boolean(),
+  }),
+);
+registry.registerPath({
+  method: 'get',
+  path: '/api/v1/patients/{id}/contact-consents',
+  summary: 'Communication consents of a patient, one per channel',
+  security: [{ cookieAuth: [] }],
+  request: { params: z.object({ id: BranchId }) },
+  responses: {
+    200: {
+      description: 'Communication consents',
+      content: { 'application/json': { schema: z.object({ data: z.array(ContactConsent) }) } },
+    },
+    404: {
+      description: 'Patient not found',
+      content: { 'application/json': { schema: ErrorResponse } },
+    },
+  },
+});
+registry.registerPath({
+  method: 'post',
+  path: '/api/v1/patients/{id}/contact-consents',
+  summary: 'Record the communication consent of one channel (updates it if the channel already has one)',
+  security: [{ cookieAuth: [] }],
+  request: {
+    params: z.object({ id: BranchId }),
+    body: {
+      content: {
+        'application/json': { schema: ContactConsentInput },
+        'multipart/form-data': { schema: ContactConsentInput },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: 'Communication consent updated',
+      content: { 'application/json': { schema: ContactConsent } },
+    },
+    201: {
+      description: 'Communication consent recorded',
+      content: { 'application/json': { schema: ContactConsent } },
+    },
+    404: {
+      description: 'Patient not found',
+      content: { 'application/json': { schema: ErrorResponse } },
+    },
+  },
+});
+registry.registerPath({
+  method: 'delete',
+  path: '/api/v1/patients/{id}/contact-consents/{consentId}',
+  summary: 'Withdraw the communication consent of a channel',
+  security: [{ cookieAuth: [] }],
+  request: { params: z.object({ id: BranchId, consentId: z.string() }) },
+  responses: {
+    204: { description: 'Communication consent withdrawn' },
+    404: {
+      description: 'Patient or consent not found',
+      content: { 'application/json': { schema: ErrorResponse } },
+    },
+  },
+});
 registry.registerPath({
   method: 'get',
   path: '/api/v1/patients/{id}/activities',
@@ -3097,6 +3174,7 @@ const FollowUpState = z.enum([
   'entregado_domicilio',
   'entregado_cliente',
   'compra_externa',
+  'reenviar',
 ]);
 const FollowUpPayload = z.object({
   cycle_id: z.string(),
@@ -3104,6 +3182,9 @@ const FollowUpPayload = z.object({
   current_state: FollowUpState,
   allowed_next: z.array(FollowUpState),
   closed: z.boolean(),
+  /** Número del pedido en su día y sucursal; empieza en 1 cada día. */
+  prepared_order: z.number().int().nullable(),
+  prepared_on: z.string().nullable(),
   events: z.array(
     z.object({
       id: z.string(),
@@ -3121,6 +3202,7 @@ const FollowUpPayload = z.object({
       pickup_at: z.string().nullable(),
       delivered_at: z.string().nullable(),
       quantity: z.number().nullable(),
+      delivery_type: z.enum(['cliente', 'mensajero']).nullable(),
     }),
   ),
 });

@@ -52,7 +52,7 @@ import { resetPasswordRouter } from './modules/auth/reset-password.js';
 export const app = express();
 app.disable('x-powered-by');
 app.use(helmet());
-app.use(cors({ origin: (origin, callback) => { if (!origin || allowedOrigins.includes(origin)) callback(null, true); else callback(new Error('Origin not allowed')); }, credentials: true }));
+app.use(cors({ origin: (origin, callback) => { if (!origin || allowedOrigins.includes(origin)) callback(null, true); else { logger.warn({ origin, allowedOrigins }, 'CORS origin rejected'); callback(new Error('Origin not allowed')); } }, credentials: true }));
 app.use((req, res, next) => { const start = Date.now(); res.on('finish', () => logger.info({ method: req.method, path: req.path, status: res.statusCode, durationMs: Date.now() - start }, 'request')); next(); });
 app.use('/api/auth/sign-in/email', rateLimit({
   windowMs: 15 * 60 * 1000,
